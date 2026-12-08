@@ -503,7 +503,18 @@ class TestSync:
         layer_cache = QgsVectorLayerCache(layer, 100)  # the model does not own it
         model = QgsAttributeTableModel(layer_cache)
         model.loadLayer()
-        assert model.columnCount() == 2
+
+        def field_columns():
+            # QGIS 4.4+ adds an Actions column
+            headers = [
+                model.headerData(
+                    c, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole
+                )
+                for c in range(model.columnCount())
+            ]
+            return [h for h in headers if h in ("kumoy_id", "name", "n")]
+
+        assert field_columns() == ["kumoy_id", "name"]
 
         env.server.columns = [Column("n", "integer")]
         env.server.add_row(2, n=6)
@@ -512,12 +523,8 @@ class TestSync:
 
         assert layer.fields().names() == ["kumoy_id", "n"]
         assert {f.id(): f["n"] for f in layer.getFeatures()} == {1: 5, 2: 6}
-        assert model.columnCount() == 2
+        assert field_columns() == ["kumoy_id", "n"]
         assert model.rowCount() == 2
-        assert (
-            model.headerData(1, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole)
-            == "n"
-        )
 
     def test_vectors_sync_in_parallel(self, env):
         env.server.add_row(1, name="a")
