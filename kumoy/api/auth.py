@@ -1,12 +1,15 @@
-"""better-auth endpoints: OAuth device authorization and sign-out."""
+"""better-auth endpoints: OAuth device authorization, revocation, sign-out.
+
+The token refresh lives in client.py, which does it on a 401.
+"""
 
 from dataclasses import dataclass
 from typing import Optional
 
+from ..constants import OAUTH_CLIENT_ID, OAUTH_SCOPE
 from . import client
 from .error import AppError
 
-CLIENT_ID = "kumoy-qgis-plugin"
 DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 
 
@@ -28,7 +31,7 @@ def request_device_code() -> DeviceCode:
     data = client.request(
         "POST",
         "/api/auth/device/code",
-        data={"client_id": CLIENT_ID},
+        data={"client_id": OAUTH_CLIENT_ID, "scope": OAUTH_SCOPE},
         auth=False,
         headers=_origin(),
     )
@@ -44,8 +47,14 @@ def request_device_code() -> DeviceCode:
     )
 
 
-def poll_device_token(device_code: str) -> Optional[str]:
-    """Return the session token, or None while approval is pending.
+@dataclass
+class Tokens:
+    access_token: str
+    refresh_token: Optional[str]
+
+
+def poll_device_token(device_code: str) -> Optional[Tokens]:
+    """Return the tokens, or None while approval is pending.
 
     Raises AppError whose `error` is the OAuth error code (access_denied,
     expired_token, slow_down, ...) for anything else.
@@ -53,11 +62,11 @@ def poll_device_token(device_code: str) -> Optional[str]:
     try:
         data = client.request(
             "POST",
-            "/api/auth/device/token",
-            data={
+            "/api/auth/oauth2/token",
+            form={
                 "grant_type": DEVICE_CODE_GRANT,
                 "device_code": device_code,
-                "client_id": CLIENT_ID,
+                "client_id": OAUTH_CLIENT_ID,
             },
             auth=False,
             headers=_origin(),
@@ -66,11 +75,29 @@ def poll_device_token(device_code: str) -> Optional[str]:
         if e.error == "authorization_pending":
             return None
         raise
-    return data.get("access_token")
+    if not isinstance(data, dict) or not data.get("access_token"):
+        raise AppError("Invalid response", "The server did not return a token")
+    return Tokens(data["access_token"], data.get("refresh_token"))
+
+
+def revoke(refresh_token: str) -> None:
+    """Revoke the refresh token and the access tokens issued from it."""
+    client.request(
+        "POST",
+        "/api/auth/oauth2/revoke",
+        form={
+            "token": refresh_token,
+            "token_type_hint": "refresh_token",
+            "client_id": OAUTH_CLIENT_ID,
+        },
+        auth=False,
+        headers=_origin(),
+    )
 
 
 def sign_out(token: str) -> None:
-    """Revoke the session on the server so a leaked token stops working."""
+    """End a pre-OAuth session (a token without a refresh token) on the server
+    so a leaked token stops working."""
     client.request(
         "POST",
         "/api/auth/sign-out",

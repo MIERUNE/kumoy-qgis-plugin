@@ -32,8 +32,8 @@ QGIS向けクラウドサービス「Kumoy」を利用するためのプラグ�
 - `kumoy/` — Kumoyドメインロジック（API・キャッシュ・プロバイダ・設定など、UI非依存の中核）
   - `kumoy/api/` — APIクライアント。`client.py` は同期（QgsBlockingNetworkRequest）で、HTTPステータスから型付きエラー（`error.py`）を投げる。401だけがセッション切れ、403は権限不足。レスポンスは `models.py` のdataclassに `from_dict` で変換
   - `kumoy/tasks.py` — `run_task()`。ブロッキング処理（API・ファイルI/O）をQgsTaskでワーカースレッドに逃がす。UI操作起点の通信はメインスレッドで直接呼ばず、必ずこれを使う
-  - `kumoy/session.py` — セッショントークン。QGIS認証DBに暗号化保存（マスターパスワード必須、保存できなければメモリのみ）。ワーカースレッドはメモリ上のコピーを読むだけ
-  - `kumoy/auth_manager.py` — OAuth Device Authorization Flow（非同期）
+  - `kumoy/session.py` — OAuthのアクセストークン（1時間、スコープ付き）とリフレッシュトークン。QGIS認証DBに暗号化保存（マスターパスワード必須、保存できなければメモリのみ）。ワーカースレッドはメモリ上のコピーを読むだけ（リフレッシュ後の保存は、マスターパスワードが解錠済みの場合のみ）
+  - `kumoy/auth_manager.py` — OAuth Device Authorization Flow（非同期。client_id `kumoy-qgis`、スコープは `constants.OAUTH_SCOPE`）。401時のトークンリフレッシュ→再送は `kumoy/api/client.py` が直列化して行う（ローテーションするリフレッシュトークンを二重使用するとサーバーが全トークンを失効させるため）
   - `kumoy/settings_manager.py` — 秘密でない設定（選択中のorganization/project、カスタムサーバURL）
   - `kumoy/provider/` — データプロバイダ。キャッシュがあれば通信せず即座に開く。ベクターは自分では同期せず、UIがロックした状態で `sync_now` を呼ぶ（完了は `sync_events` で通知）。ラスターのダウンロードはバックグラウンド
   - `kumoy/local_cache/` — ローカルキャッシュ（純粋なファイル操作のみ）。ベクターはGPKG内に同期状態を持ち、再構築は新ファイル＋差し替え

@@ -216,8 +216,8 @@ class DialogLogin(QDialog):
             ).format(verification_url)
         )
 
-    def _on_succeeded(self, token: str) -> None:
-        self.persisted = session.set_token(token)
+    def _on_succeeded(self, tokens) -> None:
+        self.persisted = session.set_token(tokens.access_token, tokens.refresh_token)
         add_xyz_connections()
         if iface is not None:
             iface.reloadConnections()

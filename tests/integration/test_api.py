@@ -228,16 +228,16 @@ def test_network_error(api, monkeypatch):
         api.user.get_public_params()
 
 
-def test_sign_out_revokes_token(api, pytestconfig):
+def test_revoke_revokes_tokens(api, pytestconfig):
     from plugin_dir.kumoy import session
 
     require_interactive()
     second = interactive_login(pytestconfig)
     saved = session._token
     try:
-        session._token = second
+        session._token = second.access_token
         assert api.user.get_me().id
-        api.auth.sign_out(second)
+        api.auth.revoke(second.refresh_token)
         with pytest.raises(api.error.UnauthorizedError):
             api.user.get_me()
     finally:

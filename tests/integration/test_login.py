@@ -38,17 +38,23 @@ def test_approved(login, plugin, pytestconfig):
     wait_until(lambda: len(events) > 1, timeout, "approval in the browser")
     assert events[1][0] == "ok", events[1]
 
+    tokens = events[1][1]
     saved = session._token
-    session._token = events[1][1]
+    # An expired access token: the client refreshes with the real endpoint
+    session._token = "expired"
+    session._refresh_token = tokens.refresh_token
     try:
         assert api.user.get_me().email
-        api.auth.sign_out(events[1][1])
+        assert session._token not in ("expired", tokens.access_token)
+        assert session._refresh_token != tokens.refresh_token  # rotated
+        api.auth.revoke(session._refresh_token)
     finally:
         session._token = saved
+        session._refresh_token = None
 
 
 def test_logout_revokes_the_session(plugin, token, project, pytestconfig):
-    """ui.account_actions.logout: local session gone, server session revoked."""
+    """ui.account_actions.logout: local login gone, tokens revoked."""
     from plugin_dir.kumoy import api, session, settings_manager
     from plugin_dir.ui import account_actions
 
@@ -57,14 +63,16 @@ def test_logout_revokes_the_session(plugin, token, project, pytestconfig):
     require_interactive()
     second = interactive_login(pytestconfig)
     try:
-        session._token = second
+        session._token = second.access_token
+        session._refresh_token = second.refresh_token
         assert account_actions.logout(ask=False)
         assert not session.is_logged_in()
         wait_for_tasks()
-        session._token = second
+        session._token = second.access_token  # revoked with its refresh token
         with pytest.raises(api.error.UnauthorizedError):
             api.user.get_me()
     finally:
         session._token = token
+        session._refresh_token = None
         # Logging out forgets the selected project
         settings_manager.select_project(project.team.organizationId, project.id)

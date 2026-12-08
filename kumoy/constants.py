@@ -42,3 +42,8 @@ MAX_RASTER_UPLOAD_BYTES = 4_000_000_000
 RESERVED_FIELD_NAME_PREFIX = "kumoy_"
 
 DOCUMENTATION_URL = "https://docs.kumoy.io/"
+
+# OAuth client (kumoy-services docs/qgis-oauth.md). "read qgis" is narrowed on
+# the server to what QGIS needs; offline_access grants the refresh token
+OAUTH_CLIENT_ID = "kumoy-qgis"
+OAUTH_SCOPE = "read qgis offline_access"

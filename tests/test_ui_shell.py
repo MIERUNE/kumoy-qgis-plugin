@@ -132,6 +132,7 @@ def shell(qgis_app, qgis_plugin_path, monkeypatch):
             monkeypatch.setattr(mod, "iface", fake_iface)
 
     monkeypatch.setattr(session, "_token", None)
+    monkeypatch.setattr(session, "_refresh_token", None)
     monkeypatch.setattr(session, "_loaded", True)
     monkeypatch.setattr(mods["root"], "_current", None)
     settings_manager.clear_selection()
@@ -176,7 +177,7 @@ def api(monkeypatch):
         ("vector", ["get_vectors", "delete_vector", "update_vector", "create_vector"]),
         ("raster", ["get_rasters", "delete_raster", "update_raster"]),
         ("user", ["get_me", "get_public_params"]),
-        ("auth", ["sign_out"]),
+        ("auth", ["sign_out", "revoke"]),
     ):
         for name in names:
             monkeypatch.setattr(getattr(real_api, module), name, unexpected)
@@ -389,6 +390,18 @@ class TestLogout:
         assert shell.settings.selected_project_id() == ""
         assert len(shell.closed.calls) == 1
         assert len(shell.refreshes.calls) == 1
+
+    def test_oauth_login_revokes_the_refresh_token(self, shell, api, monkeypatch):
+        log_in(shell, monkeypatch)
+        monkeypatch.setattr(shell.session, "_refresh_token", "rt")
+        revoked = []
+        monkeypatch.setattr(api.auth, "revoke", revoked.append)
+        assert shell.account_actions.logout()
+        shell.tasks.flush()
+
+        assert revoked == ["rt"]
+        assert not shell.session.is_logged_in()
+        assert shell.session.get_refresh_token() is None
 
     def test_sign_out_failure_still_logs_out(self, shell, api, monkeypatch):
         log_in(shell, monkeypatch)

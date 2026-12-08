@@ -62,11 +62,11 @@ def wait_for_tasks(timeout: float = 60) -> None:
     )
 
 
-def interactive_login(config) -> str:
+def interactive_login(config):
     """Log in through the plugin's device flow, approved by a person.
 
     Prints the URL and code (past pytest's output capture) and waits until
-    they are approved in the browser. Returns the plugin's session token.
+    they are approved in the browser. Returns the api.auth.Tokens.
     """
     from plugin_dir.kumoy import api
 
@@ -82,14 +82,14 @@ def interactive_login(config) -> str:
     while time.monotonic() < deadline:
         time.sleep(interval)
         try:
-            token = api.auth.poll_device_token(code.device_code)
+            tokens = api.auth.poll_device_token(code.device_code)
         except api.error.AppError as e:
             if e.error != "slow_down":
                 raise
             interval += 5
             continue
-        if token:
-            return token
+        if tokens:
+            return tokens
     pytest.fail("the login code was not approved in time")
 
 
@@ -172,16 +172,17 @@ def token(plugin, pytestconfig):
     """KUMOY_E2E_TOKEN, or a login approved in the browser.
 
     Not session.set_token(): that may ask for the QGIS master password, which
-    would block headless.
+    would block headless. Without a refresh token in the session, tests that
+    put a bad token in get their 401 instead of a refresh.
     """
     from plugin_dir.kumoy import api, session
 
     value = os.environ.get("KUMOY_E2E_TOKEN")
     if not value:
-        value = interactive_login(pytestconfig)
+        value = interactive_login(pytestconfig).access_token
         _tell(
             pytestconfig,
-            "Logged in. To skip the login next time (valid for 7 days of use):\n"
+            "Logged in. To skip the login next time (valid for 1 hour):\n"
             f"  export KUMOY_E2E_TOKEN={value}",
         )
     session._token = value
