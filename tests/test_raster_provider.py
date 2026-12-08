@@ -1,17 +1,21 @@
-"""kumoy/provider raster のテスト
+"""Kumoy raster provider, its placeholder and the download by ui/layers/sync.py.
 
-URI 解析と、内部 gdal プロバイダへの委譲（描画に必要な read 系が機能すること）を
-検証する。ダウンロードは行わず、キャッシュ済みの GeoTIFF を指すよう差し替える。
+download_raster is replaced by a fake that writes the GeoTIFF into the
+(temporary) cache.
 """
 
+import os
+import threading
+
 import pytest
+
+URI = "project_id=p-1;raster_id=r-2;raster_name=dem;"
 
 
 def _make_geotiff(path: str):
     from osgeo import gdal, osr
 
-    drv = gdal.GetDriverByName("GTiff")
-    ds = drv.Create(path, 64, 48, 3, gdal.GDT_Byte)
+    ds = gdal.GetDriverByName("GTiff").Create(path, 64, 48, 3, gdal.GDT_Byte)
     srs = osr.SpatialReference()
     srs.ImportFromEPSG(4326)
     ds.SetProjection(srs.ExportToWkt())
@@ -19,6 +23,27 @@ def _make_geotiff(path: str):
     for b in range(1, 4):
         ds.GetRasterBand(b).Fill(b * 40)
     ds.Close()
+
+
+def _render(layer):
+    from qgis.core import (
+        QgsCoordinateReferenceSystem,
+        QgsMapRendererSequentialJob,
+        QgsMapSettings,
+        QgsRectangle,
+    )
+    from qgis.PyQt.QtCore import QSize
+
+    settings = QgsMapSettings()
+    settings.setLayers([layer])
+    settings.setExtent(QgsRectangle(10, 45.2, 16.4, 50))  # the test raster's
+    settings.setOutputSize(QSize(128, 96))
+    settings.setDestinationCrs(QgsCoordinateReferenceSystem("EPSG:4326"))
+    job = QgsMapRendererSequentialJob(settings)
+    job.start()
+    job.waitForFinished()
+    px = job.renderedImage().pixel(64, 48)
+    return (px >> 16) & 0xFF, (px >> 8) & 0xFF, px & 0xFF
 
 
 @pytest.fixture(scope="module")
@@ -29,154 +54,258 @@ def registered_metadata(qgis_app):
         KumoyRasterProviderMetadata,
     )
 
-    # 同一キーの二重登録は False になるだけで無害（他テストとの実行順に依存しない）。
+    # Registering a key twice just returns False
     QgsProviderRegistry.instance().registerProvider(KumoyRasterProviderMetadata())
 
 
-@pytest.mark.usefixtures("qgis_plugin_path", "registered_metadata")
+@pytest.fixture
+def env(registered_metadata, qgis_app, tmp_path, monkeypatch):
+    """Temporary cache, fake downloads, the sync UI, a clean project after."""
+    from types import SimpleNamespace
+
+    from qgis.core import QgsProject
+
+    from plugin_dir.kumoy import download, session
+    from plugin_dir.kumoy.local_cache import raster
+    from plugin_dir.kumoy.tasks import Canceled
+    from plugin_dir.ui.layers import sync as layer_sync
+
+    cache_dir = tmp_path / "rasters"
+    cache_dir.mkdir()
+    monkeypatch.setattr(raster, "_get_cache_dir", lambda: str(cache_dir))
+    monkeypatch.setattr(session, "is_logged_in", lambda: True)
+    env = SimpleNamespace(
+        downloads=[],
+        error=None,
+        gate=None,
+        reported=[],
+        tif=str(cache_dir / "r-2.tif"),
+        project_file=str(tmp_path / "map.qgs"),
+    )
+
+    def fake_download(raster_id, progress_callback=None, is_canceled=None):
+        env.downloads.append(raster_id)
+        if env.gate is not None:
+            env.gate.wait(10)
+        if is_canceled is not None and is_canceled():
+            raise Canceled()
+        if env.error is not None:
+            raise env.error
+        _make_geotiff(env.tif)
+        return env.tif
+
+    def wait():
+        # The UI downloads from a QTimer 0 and blocks until done
+        for _ in range(5):
+            qgis_app.processEvents()
+        assert not layer_sync._busy and not layer_sync._pending
+
+    monkeypatch.setattr(download, "download_raster", fake_download)
+    monkeypatch.setattr(
+        layer_sync, "handle_api_error", lambda e, **kw: env.reported.append(e)
+    )
+    env.wait = wait
+    env.ui = layer_sync
+    layer_sync.register()
+    yield env
+    env.gate = None
+    wait()
+    layer_sync.unregister()
+    QgsProject.instance().clear()
+
+
+def _layer(name="dem"):
+    from qgis.core import QgsRasterLayer
+
+    from plugin_dir.kumoy import constants
+
+    return QgsRasterLayer(URI, name, constants.RASTER_DATA_PROVIDER_KEY)
+
+
+def _layers():
+    from qgis.core import QgsProject
+
+    return list(QgsProject.instance().mapLayers().values())
+
+
 class TestParseUri:
-    def _fn(self):
+    def test_parses_all_parts(self, registered_metadata):
         from plugin_dir.kumoy.provider.raster_dataprovider import parse_uri
 
-        return parse_uri
+        assert parse_uri(URI) == ("p-1", "r-2", "dem")
 
-    def test_parses_all_parts(self):
-        project_id, raster_id, raster_name = self._fn()(
-            "project_id=p-1;raster_id=r-2;raster_name=dem;"
-        )
-        assert project_id == "p-1"
-        assert raster_id == "r-2"
-        assert raster_name == "dem"
+    def test_requires_ids(self, registered_metadata):
+        from plugin_dir.kumoy.provider.raster_dataprovider import parse_uri
 
-    def test_raises_without_required(self):
         with pytest.raises(ValueError):
-            self._fn()("raster_name=dem;")
+            parse_uri("raster_name=dem;")
 
 
-@pytest.mark.usefixtures("qgis_plugin_path", "registered_metadata")
-class TestRasterDataProvider:
-    @pytest.fixture
-    def tif(self, tmp_path, monkeypatch):
-        from plugin_dir.kumoy.provider import raster_dataprovider as rp
-
-        path = str(tmp_path / "r-2.tif")
-        _make_geotiff(path)
-
-        # ダウンロードを発生させず、キャッシュ済みファイルを指すよう差し替える。
-        monkeypatch.setattr(rp.local_cache.raster, "is_cached", lambda rid: True)
-        monkeypatch.setattr(rp.local_cache.raster, "get_cache_path", lambda rid: path)
-        return path
-
-    def test_layer_is_valid_and_renders(self, tif):
-        from qgis.core import QgsRasterLayer
-
-        from plugin_dir.kumoy import constants
-
-        uri = "project_id=p-1;raster_id=r-2;raster_name=dem;"
-        layer = QgsRasterLayer(uri, "dem", constants.RASTER_DATA_PROVIDER_KEY)
+class TestCached:
+    def test_reads_the_cached_cog_without_network(self, env):
+        _make_geotiff(env.tif)
+        layer = _layer()
 
         assert layer.isValid()
         assert layer.crs().authid() == "EPSG:4326"
-        assert layer.bandCount() == 3
-        assert layer.width() == 64
-        assert layer.height() == 48
-
-        provider = layer.dataProvider()
-        assert provider.raster_id == "r-2"
-
-        block = provider.block(1, layer.extent(), layer.width(), layer.height())
-        assert block is not None and block.isValid()
+        assert (layer.bandCount(), layer.width(), layer.height()) == (3, 64, 48)
+        block = layer.dataProvider().block(1, layer.extent(), 64, 48)
         assert block.value(0, 0) == 40.0
 
-    def test_renders_through_map_job(self, tif):
-        """描画パイプラインは QgsRasterPipe をコピーしプロバイダを clone する。
+    def test_renders_through_map_job(self, env):
+        """The render pipeline clones the provider; a clone that loses the
+        Python overrides renders blank (or crashes on a pure virtual)."""
+        _make_geotiff(env.tif)
+        assert _render(_layer()) == (40, 80, 120)
 
-        この経路を block() 直叩きテストは通らない。ここで実際にマップジョブで
-        描画し、ピクセルが出る（背景の白ではない）ことまで確認して以下を防ぐ:
-        - clone が自分自身（Python サブクラス）を返すと、GC でオーバーライドが
-          失われ block() が空ブロックにフォールバック → 真っ白で何も描画されない。
-        - 所有権の扱いを誤ると "pure virtual method called" で segfault する。
-        """
-        from qgis.core import (
-            QgsCoordinateReferenceSystem,
-            QgsMapRendererSequentialJob,
-            QgsMapSettings,
-            QgsRasterLayer,
-        )
-        from qgis.PyQt.QtCore import QSize
+    def test_added_layer_is_not_reloaded(self, env):
+        from qgis.core import QgsProject
 
-        from plugin_dir.kumoy import constants
+        _make_geotiff(env.tif)
+        layer = _layer()
+        provider = layer.dataProvider()
+        QgsProject.instance().addMapLayer(layer)
+        env.wait()
 
-        uri = "project_id=p-1;raster_id=r-2;raster_name=dem;"
-        layer = QgsRasterLayer(uri, "dem", constants.RASTER_DATA_PROVIDER_KEY)
-        assert layer.isValid()
+        assert env.downloads == []
+        assert layer.dataProvider() is provider
 
-        ms = QgsMapSettings()
-        ms.setLayers([layer])
-        ms.setExtent(layer.extent())
-        ms.setOutputSize(QSize(128, 96))
-        ms.setDestinationCrs(QgsCoordinateReferenceSystem("EPSG:4326"))
 
-        job = QgsMapRendererSequentialJob(ms)
-        job.start()
-        job.waitForFinished()
-        image = job.renderedImage()
+class TestPlaceholder:
+    def test_uncached_layer_is_valid_and_empty_without_network(self, env):
+        layer = _layer()
 
-        assert image.width() == 128
-        assert image.height() == 96
+        assert layer.isValid()  # an invalid layer triggers QGIS's bad-layer dialog
+        assert layer.extent().isNull()
+        assert layer.dataProvider().xSize() == 0
+        assert env.downloads == []
 
-        # 中央ピクセルがラスタの実値（band値 40/80/120）であること。
-        # 各バンド一様値なのでコントラスト強調なし＝生値が出る。背景白(255,255,255)
-        # のまま＝「描画されていない」を確実に弾く。
-        px = image.pixel(64, 48)
-        r, g, b = (px >> 16) & 0xFF, (px >> 8) & 0xFF, px & 0xFF
-        assert (r, g, b) == (40, 80, 120)
+    def test_renders_nothing_without_crashing(self, env):
+        assert _render(_layer()) == (255, 255, 255)
+        assert env.downloads == []
 
-    def test_download_branch_constructs_and_leaves_no_dialog(
-        self, tmp_path, monkeypatch
-    ):
-        """未キャッシュ＝ダウンロード経路（進捗ダイアログ付き）の唯一のカバレッジ。
+    def test_worker_thread_downloads_while_opening(self, env):
+        """Processing opens layers in a worker thread and needs the data."""
+        widths = []
+        thread = threading.Thread(target=lambda: widths.append(_layer().width()))
+        thread.start()
+        thread.join()
 
-        他テストは is_cached=True でこの分岐を通らない。ここでは sync をモックして
-        ダウンロード完了を模し、(1) その経路でも valid なプロバイダになること、
-        (2) 構築後イベントを回しても可視の QProgressDialog が残らないことを確認する。
+        assert widths == [64]
+        assert env.downloads == ["r-2"]
 
-        注: 実機(macOS)で稀に起きる「100%のまま閉じない」は QProgressDialog の
-        自動表示タイマーが close() 後に発火して再表示される競合が原因で、finally の
-        reset() でタイマーを止めて対処している。この競合は headless では再現しない
-        ため、本テストはダイアログ後始末の意図ドキュメント＋経路カバレッジに留まる。
-        """
-        from qgis.PyQt.QtWidgets import QApplication, QProgressDialog
 
-        from plugin_dir.kumoy import constants
-        from plugin_dir.kumoy.provider import raster_dataprovider as rp
+class TestDownload:
+    def _save_project_with_styled_layer(self, env):
+        from qgis.core import QgsProject, QgsRasterRange
 
-        path = str(tmp_path / "r-dl.tif")
-        _make_geotiff(path)
+        _make_geotiff(env.tif)
+        layer = _layer()
+        layer.renderer().setOpacity(0.5)
+        layer.dataProvider().setUserNoDataValue(3, [QgsRasterRange(7, 7)])
+        QgsProject.instance().addMapLayer(layer)
+        assert QgsProject.instance().write(env.project_file)
+        QgsProject.instance().clear()
+        os.remove(env.tif)  # opened on a machine without cache
 
-        monkeypatch.setattr(rp.local_cache.raster, "is_cached", lambda rid: False)
-        monkeypatch.setattr(rp.local_cache.raster, "get_cache_path", lambda rid: path)
+    def test_project_layer_comes_alive_with_its_saved_style(self, env):
+        from qgis.core import QgsProject
 
-        def fake_sync(raster_id, progress_callback=None, is_canceled=None):
-            # 実ダウンロードの進捗更新を模して自動表示タイマーを arm させる。
-            if progress_callback:
-                progress_callback(0)
-                progress_callback(100)
-            return path
+        self._save_project_with_styled_layer(env)
+        assert QgsProject.instance().read(env.project_file)
+        env.wait()
 
-        monkeypatch.setattr(rp.local_cache.raster, "sync_local_cache", fake_sync)
+        [layer] = _layers()
+        assert env.downloads == ["r-2"]
+        assert layer.width() == 64
+        assert layer.renderer().type() == "multibandcolor"
+        assert layer.renderer().opacity() == 0.5
+        [nodata] = layer.dataProvider().userNoDataValues(3)
+        assert (nodata.min(), nodata.max()) == (7, 7)
+        assert _render(layer) != (255, 255, 255)
 
-        uri = "project_id=p-1;raster_id=r-dl;raster_name=dem;"
-        provider = rp.KumoyRasterDataProvider(uri)
-        assert provider.isValid()
+    def test_new_layer_gets_default_style_of_the_real_bands(self, env):
+        from qgis.core import QgsProject
 
-        # queue された自動表示タイマーを発火させる。
-        for _ in range(3):
-            QApplication.processEvents()
+        layer = _layer()
+        assert layer.renderer().type() == "singlebandgray"  # from the placeholder
+        QgsProject.instance().addMapLayer(layer)
+        env.wait()
 
-        visible = [
-            w
-            for w in QApplication.topLevelWidgets()
-            if isinstance(w, QProgressDialog) and w.isVisible()
-        ]
-        assert visible == []
+        assert layer.renderer().type() == "multibandcolor"
+        assert _render(layer) == (40, 80, 120)
+
+    def test_failed_download_reports_and_removes_the_added_layer(self, env):
+        from qgis.core import QgsProject
+
+        from plugin_dir.kumoy.api.error import NetworkError
+
+        env.error = NetworkError("offline")
+        QgsProject.instance().addMapLayer(_layer())
+        env.wait()
+
+        assert env.reported == [env.error]
+        assert _layers() == []
+
+    def test_project_layer_stays_on_failure_and_sync_data_retries(self, env):
+        from qgis.core import QgsProject
+
+        from plugin_dir.kumoy.api.error import NetworkError
+
+        self._save_project_with_styled_layer(env)
+        env.error = NetworkError("offline")
+        assert QgsProject.instance().read(env.project_file)
+        env.wait()
+
+        [layer] = _layers()
+        assert env.reported == [env.error]
+        assert env.ui.needs_sync(layer)
+
+        env.error = None
+        env.ui.sync_layers([layer])
+        env.wait()
+        assert layer.width() == 64
+        assert layer.renderer().opacity() == 0.5
+        assert not env.ui.needs_sync(layer)
+
+    def test_cancel_removes_the_added_layer_quietly(self, env):
+        from qgis.core import QgsProject
+        from qgis.PyQt.QtCore import QTimer
+        from qgis.PyQt.QtWidgets import QApplication, QProgressDialog, QPushButton
+
+        env.gate = threading.Event()
+
+        def click_cancel():
+            (dialog,) = [
+                w
+                for w in QApplication.topLevelWidgets()
+                if isinstance(w, QProgressDialog) and w.isVisible()
+            ]
+            dialog.findChild(QPushButton).click()
+            env.gate.set()
+
+        QTimer.singleShot(1000, click_cancel)  # the dialog shows after 300 ms
+        QgsProject.instance().addMapLayer(_layer())
+        env.wait()
+
+        assert env.gate.is_set()
+        assert env.reported == []
+        assert _layers() == []
+
+    def test_login_downloads_layers_opened_while_logged_out(self, env, monkeypatch):
+        from qgis.core import QgsProject
+
+        from plugin_dir.kumoy import session
+
+        monkeypatch.setattr(session, "is_logged_in", lambda: False)
+        layer = _layer()
+        QgsProject.instance().addMapLayer(layer)
+        env.wait()
+        assert env.downloads == []
+        assert _layers() == [layer]  # kept for the login
+
+        monkeypatch.setattr(session, "is_logged_in", lambda: True)
+        env.ui._on_session_changed()
+        env.wait()
+        assert env.downloads == ["r-2"]
+        assert layer.width() == 64
