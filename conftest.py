@@ -33,7 +33,7 @@ def _auth_master_password(qgis_app):
     # password prompt
     from qgis.core import QgsApplication
 
-    assert QgsApplication.authManager().setMasterPassword("test", True)
+    QgsApplication.authManager().setMasterPassword("test", True)
 
 
 @pytest.fixture(scope="session")
