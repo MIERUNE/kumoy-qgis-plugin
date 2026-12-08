@@ -87,7 +87,7 @@ def revoke(refresh_token: str) -> None:
         "/api/auth/oauth2/revoke",
         form={
             "token": refresh_token,
-            "token_type_hint": "refresh_token",
+            "token_type_hint": "refresh_token",  # nosec B105 - parameter value, no secret
             "client_id": OAUTH_CLIENT_ID,
         },
         auth=False,

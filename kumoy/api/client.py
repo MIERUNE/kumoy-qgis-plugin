@@ -65,7 +65,7 @@ def request(
     token = session.get_token() if auth else None
     if auth and not token:
         error = UnauthorizedError("Unauthorized", "Not logged in")
-        error.rejected_token = ""
+        error.rejected_token = token or ""
         raise error
 
     blocking, err = _send(method, url, token, data, form, headers)
