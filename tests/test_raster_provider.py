@@ -1,10 +1,11 @@
-"""Kumoy raster provider, its placeholder and the reload after download.
+"""Kumoy raster provider, its placeholder and the download by ui/layers/sync.py.
 
-Downloads are replaced by a recorder; "the download finished" is simulated by
-writing the GeoTIFF into the (temporary) cache.
+download_raster is replaced by a fake that writes the GeoTIFF into the
+(temporary) cache.
 """
 
 import os
+import threading
 
 import pytest
 
@@ -58,29 +59,58 @@ def registered_metadata(qgis_app):
 
 
 @pytest.fixture
-def env(registered_metadata, tmp_path, monkeypatch):
-    """Temporary cache, recorded fetches, and a clean project afterwards."""
+def env(registered_metadata, qgis_app, tmp_path, monkeypatch):
+    """Temporary cache, fake downloads, the sync UI, a clean project after."""
     from types import SimpleNamespace
 
     from qgis.core import QgsProject
 
-    from plugin_dir.kumoy import download
+    from plugin_dir.kumoy import download, session
     from plugin_dir.kumoy.local_cache import raster
+    from plugin_dir.kumoy.tasks import Canceled
+    from plugin_dir.ui.layers import sync as layer_sync
 
     cache_dir = tmp_path / "rasters"
     cache_dir.mkdir()
     monkeypatch.setattr(raster, "_get_cache_dir", lambda: str(cache_dir))
-    fetches = []
-    monkeypatch.setattr(
-        download,
-        "fetch_raster",
-        lambda rid, name, on_ready=None: fetches.append((rid, name, on_ready)),
-    )
-    yield SimpleNamespace(
-        fetches=fetches,
+    monkeypatch.setattr(session, "is_logged_in", lambda: True)
+    env = SimpleNamespace(
+        downloads=[],
+        error=None,
+        gate=None,
+        reported=[],
         tif=str(cache_dir / "r-2.tif"),
         project_file=str(tmp_path / "map.qgs"),
     )
+
+    def fake_download(raster_id, progress_callback=None, is_canceled=None):
+        env.downloads.append(raster_id)
+        if env.gate is not None:
+            env.gate.wait(10)
+        if is_canceled is not None and is_canceled():
+            raise Canceled()
+        if env.error is not None:
+            raise env.error
+        _make_geotiff(env.tif)
+        return env.tif
+
+    def wait():
+        # The UI downloads from a QTimer 0 and blocks until done
+        for _ in range(5):
+            qgis_app.processEvents()
+        assert not layer_sync._busy and not layer_sync._pending
+
+    monkeypatch.setattr(download, "download_raster", fake_download)
+    monkeypatch.setattr(
+        layer_sync, "handle_api_error", lambda e, **kw: env.reported.append(e)
+    )
+    env.wait = wait
+    env.ui = layer_sync
+    layer_sync.register()
+    yield env
+    env.gate = None
+    wait()
+    layer_sync.unregister()
     QgsProject.instance().clear()
 
 
@@ -90,6 +120,12 @@ def _layer(name="dem"):
     from plugin_dir.kumoy import constants
 
     return QgsRasterLayer(URI, name, constants.RASTER_DATA_PROVIDER_KEY)
+
+
+def _layers():
+    from qgis.core import QgsProject
+
+    return list(QgsProject.instance().mapLayers().values())
 
 
 class TestParseUri:
@@ -111,7 +147,6 @@ class TestCached:
         layer = _layer()
 
         assert layer.isValid()
-        assert env.fetches == []
         assert layer.crs().authid() == "EPSG:4326"
         assert (layer.bandCount(), layer.width(), layer.height()) == (3, 64, 48)
         block = layer.dataProvider().block(1, layer.extent(), 64, 48)
@@ -123,24 +158,44 @@ class TestCached:
         _make_geotiff(env.tif)
         assert _render(_layer()) == (40, 80, 120)
 
+    def test_added_layer_is_not_reloaded(self, env):
+        from qgis.core import QgsProject
+
+        _make_geotiff(env.tif)
+        layer = _layer()
+        provider = layer.dataProvider()
+        QgsProject.instance().addMapLayer(layer)
+        env.wait()
+
+        assert env.downloads == []
+        assert layer.dataProvider() is provider
+
 
 class TestPlaceholder:
-    def test_uncached_layer_is_valid_empty_and_fetches(self, env):
+    def test_uncached_layer_is_valid_and_empty_without_network(self, env):
         layer = _layer()
 
         assert layer.isValid()  # an invalid layer triggers QGIS's bad-layer dialog
         assert layer.extent().isNull()
         assert layer.dataProvider().xSize() == 0
-        assert [f[:2] for f in env.fetches] == [("r-2", "dem")]
+        assert env.downloads == []
 
     def test_renders_nothing_without_crashing(self, env):
-        layer = _layer()
-        assert _render(layer) == (255, 255, 255)
-        # Clones made by the renderer do not start more downloads
-        assert len(env.fetches) == 1
+        assert _render(_layer()) == (255, 255, 255)
+        assert env.downloads == []
+
+    def test_worker_thread_downloads_while_opening(self, env):
+        """Processing opens layers in a worker thread and needs the data."""
+        widths = []
+        thread = threading.Thread(target=lambda: widths.append(_layer().width()))
+        thread.start()
+        thread.join()
+
+        assert widths == [64]
+        assert env.downloads == ["r-2"]
 
 
-class TestReload:
+class TestDownload:
     def _save_project_with_styled_layer(self, env):
         from qgis.core import QgsProject, QgsRasterRange
 
@@ -151,23 +206,17 @@ class TestReload:
         QgsProject.instance().addMapLayer(layer)
         assert QgsProject.instance().write(env.project_file)
         QgsProject.instance().clear()
+        os.remove(env.tif)  # opened on a machine without cache
 
     def test_project_layer_comes_alive_with_its_saved_style(self, env):
         from qgis.core import QgsProject
 
-        from plugin_dir.ui.layers import raster as raster_layers
-
         self._save_project_with_styled_layer(env)
-        os.rename(env.tif, env.tif + ".away")  # opened on a machine without cache
-
         assert QgsProject.instance().read(env.project_file)
-        [layer] = QgsProject.instance().mapLayers().values()
-        assert layer.isValid() and layer.extent().isNull()
-        assert env.fetches
+        env.wait()
 
-        os.rename(env.tif + ".away", env.tif)  # the download finished
-        raster_layers.reload_layers("r-2")
-
+        [layer] = _layers()
+        assert env.downloads == ["r-2"]
         assert layer.width() == 64
         assert layer.renderer().type() == "multibandcolor"
         assert layer.renderer().opacity() == 0.5
@@ -178,216 +227,85 @@ class TestReload:
     def test_new_layer_gets_default_style_of_the_real_bands(self, env):
         from qgis.core import QgsProject
 
-        from plugin_dir.ui.layers import raster as raster_layers
-
         layer = _layer()
         assert layer.renderer().type() == "singlebandgray"  # from the placeholder
         QgsProject.instance().addMapLayer(layer)
-
-        _make_geotiff(env.tif)
-        raster_layers.reload_layers("r-2")
+        env.wait()
 
         assert layer.renderer().type() == "multibandcolor"
         assert _render(layer) == (40, 80, 120)
 
-    def test_skips_layers_already_reading_the_cog(self, env):
+    def test_failed_download_reports_and_removes_the_added_layer(self, env):
         from qgis.core import QgsProject
 
-        from plugin_dir.ui.layers import raster as raster_layers
+        from plugin_dir.kumoy.api.error import NetworkError
 
-        _make_geotiff(env.tif)
-        layer = _layer()
-        QgsProject.instance().addMapLayer(layer)
-        layer.renderer().setOpacity(0.25)  # an edit a reload would undo
-        provider = layer.dataProvider()
+        env.error = NetworkError("offline")
+        QgsProject.instance().addMapLayer(_layer())
+        env.wait()
 
-        raster_layers.reload_layers("r-2")
+        assert env.reported == [env.error]
+        assert _layers() == []
 
-        assert layer.dataProvider() is provider
-        assert layer.renderer().opacity() == 0.25
-
-
-class TestAddRasterToMap:
-    def _raster(self):
-        from plugin_dir.kumoy.api.models import Raster
-
-        return Raster(id="r-2", name="dem", projectId="p-1")
-
-    def test_adds_at_once_and_fills_in_when_cached(self, env):
+    def test_project_layer_stays_on_failure_and_sync_data_retries(self, env):
         from qgis.core import QgsProject
 
-        from plugin_dir.ui.layers import raster as raster_layers
+        from plugin_dir.kumoy.api.error import NetworkError
 
-        raster_layers.add_raster_to_map(self._raster())
-        # Added right away as a placeholder, which starts the download, so
-        # that the Layers panel can show its progress
-        [layer] = QgsProject.instance().mapLayers().values()
-        assert layer.dataProvider().xSize() == 0
-        assert [f[:2] for f in env.fetches] == [("r-2", "dem")]
+        self._save_project_with_styled_layer(env)
+        env.error = NetworkError("offline")
+        assert QgsProject.instance().read(env.project_file)
+        env.wait()
 
-        _make_geotiff(env.tif)
-        raster_layers.reload_layers("r-2")
+        [layer] = _layers()
+        assert env.reported == [env.error]
+        assert env.ui.needs_sync(layer)
 
-        assert layer.dataProvider().xSize() == 64
-        # The default style of the real bands, not of the placeholder
-        assert layer.renderer().type() == "multibandcolor"
+        env.error = None
+        env.ui.sync_layers([layer])
+        env.wait()
+        assert layer.width() == 64
+        assert layer.renderer().opacity() == 0.5
+        assert not env.ui.needs_sync(layer)
 
-    def test_cached_raster_is_added_complete(self, env):
+    def test_cancel_removes_the_added_layer_quietly(self, env):
         from qgis.core import QgsProject
+        from qgis.PyQt.QtCore import QTimer
+        from qgis.PyQt.QtWidgets import QApplication, QProgressDialog, QPushButton
 
-        from plugin_dir.ui.layers import raster as raster_layers
+        env.gate = threading.Event()
 
-        _make_geotiff(env.tif)
-        raster_layers.add_raster_to_map(self._raster())
-        [layer] = QgsProject.instance().mapLayers().values()
-        assert layer.dataProvider().xSize() == 64
-        assert env.fetches == []
+        def click_cancel():
+            (dialog,) = [
+                w
+                for w in QApplication.topLevelWidgets()
+                if isinstance(w, QProgressDialog) and w.isVisible()
+            ]
+            dialog.findChild(QPushButton).click()
+            env.gate.set()
 
+        QTimer.singleShot(1000, click_cancel)  # the dialog shows after 300 ms
+        QgsProject.instance().addMapLayer(_layer())
+        env.wait()
 
-class TestLoginRetry:
-    def test_login_refetches_placeholders_opened_while_logged_out(
-        self, env, monkeypatch
-    ):
+        assert env.gate.is_set()
+        assert env.reported == []
+        assert _layers() == []
+
+    def test_login_downloads_layers_opened_while_logged_out(self, env, monkeypatch):
         from qgis.core import QgsProject
 
         from plugin_dir.kumoy import session
-        from plugin_dir.ui.layers import raster as raster_layers
-
-        layer = _layer()
-        QgsProject.instance().addMapLayer(layer)
-        env.fetches.clear()  # the constructor's attempt failed: not logged in
 
         monkeypatch.setattr(session, "is_logged_in", lambda: False)
-        raster_layers._on_session_changed()
-        assert env.fetches == []
+        layer = _layer()
+        QgsProject.instance().addMapLayer(layer)
+        env.wait()
+        assert env.downloads == []
+        assert _layers() == [layer]  # kept for the login
 
         monkeypatch.setattr(session, "is_logged_in", lambda: True)
-        raster_layers._on_session_changed()
-        assert [f[:2] for f in env.fetches] == [("r-2", "dem")]
-
-
-class TestDownloadIndicator:
-    """The Layers panel shows a raster download; real download tasks, only
-    the HTTP transfer is replaced."""
-
-    @pytest.fixture
-    def panel(self, registered_metadata, tmp_path, monkeypatch):
-        import threading
-        import types
-
-        from qgis.core import QgsLayerTreeModel, QgsProject
-        from qgis.gui import QgsLayerTreeView
-
-        from plugin_dir.kumoy import download
-        from plugin_dir.kumoy.local_cache import raster
-        from plugin_dir.ui.layers import download_indicator
-        from plugin_dir.ui.layers import raster as raster_layers
-
-        cache_dir = tmp_path / "rasters"
-        cache_dir.mkdir()
-        monkeypatch.setattr(raster, "_get_cache_dir", lambda: str(cache_dir))
-        view = QgsLayerTreeView()
-        model = QgsLayerTreeModel(QgsProject.instance().layerTreeRoot(), view)
-        view.setModel(model)
-        monkeypatch.setattr(
-            download_indicator,
-            "iface",
-            types.SimpleNamespace(layerTreeView=lambda: view),
-        )
-        state = types.SimpleNamespace(
-            view=view, model=model, gate=threading.Event(), fail=None, calls=0
-        )
-
-        def fake_download(raster_id, progress, is_canceled):
-            state.calls += 1
-            progress(40)
-            while not state.gate.wait(0.01):
-                if is_canceled():
-                    from plugin_dir.kumoy.tasks import Canceled
-
-                    raise Canceled()
-            if state.fail is not None:
-                raise state.fail
-            src = str(tmp_path / f"{raster_id}-{state.calls}.tif")
-            _make_geotiff(src)
-            return raster.store(raster_id, src)
-
-        monkeypatch.setattr(download, "download_raster", fake_download)
-        monkeypatch.setattr(raster_layers, "_report_failure", lambda *a: None)
-        raster_layers.register()
-        yield state
-        state.gate.set()
-        raster_layers.unregister()
-        QgsProject.instance().clear()
-
-    @staticmethod
-    def _indicators(panel, layer):
-        from qgis.core import QgsProject
-
-        node = QgsProject.instance().layerTreeRoot().findLayer(layer.id())
-        return [
-            i
-            for i in panel.view.indicators(node)
-            if i.property("kumoyDownloadIndicator")
-        ]
-
-    @staticmethod
-    def _pump_until(condition, timeout=10):
-        import time
-
-        from qgis.PyQt.QtCore import QCoreApplication
-
-        deadline = time.monotonic() + timeout
-        while not condition():
-            assert time.monotonic() < deadline, "timed out"
-            QCoreApplication.processEvents()
-            time.sleep(0.005)
-
-    def _add(self):
-        from qgis.core import QgsProject
-
-        from plugin_dir.kumoy.api.models import Raster
-        from plugin_dir.ui.layers import raster as raster_layers
-
-        raster_layers.add_raster_to_map(Raster(id="r-2", name="dem", projectId="p-1"))
-        [layer] = QgsProject.instance().mapLayers().values()
-        return layer
-
-    def test_progress_then_hidden_when_done(self, panel):
-        layer = self._add()
-        self._pump_until(
-            lambda: (
-                "40%" in "".join(i.toolTip() for i in self._indicators(panel, layer))
-            )
-        )
-        panel.gate.set()
-        self._pump_until(lambda: layer.dataProvider().xSize() == 64)
-        self._pump_until(lambda: not self._indicators(panel, layer))
-
-    def test_failure_shows_why_and_click_retries(self, panel):
-        from plugin_dir.kumoy.api.error import NetworkError
-
-        panel.fail = NetworkError("offline")
-        layer = self._add()
-        panel.gate.set()
-        self._pump_until(
-            lambda: (
-                "failed" in "".join(i.toolTip() for i in self._indicators(panel, layer))
-            )
-        )
-        assert "offline" in self._indicators(panel, layer)[0].toolTip()
-
-        panel.fail = None
-        self._indicators(panel, layer)[0].clicked.emit(panel.model.index(0, 0))
-        self._pump_until(lambda: layer.dataProvider().xSize() == 64)
-        self._pump_until(lambda: not self._indicators(panel, layer))
-
-    def test_cancel_removes_the_layer_it_added(self, panel):
-        from qgis.core import QgsApplication, QgsProject
-
-        added = self._add()
-        self._pump_until(lambda: self._indicators(panel, added))
-        layer_id = added.id()
-        for task in QgsApplication.taskManager().activeTasks():
-            task.cancel()
-        self._pump_until(lambda: QgsProject.instance().mapLayer(layer_id) is None)
+        env.ui._on_session_changed()
+        env.wait()
+        assert env.downloads == ["r-2"]
+        assert layer.width() == 64

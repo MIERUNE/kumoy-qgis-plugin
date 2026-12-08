@@ -4,14 +4,15 @@ The layer stores only the Kumoy URI; the pixels come from the cached COG,
 read through an inner gdal provider. A saved project therefore keeps working
 after the cache is cleared or on another machine.
 
-QGIS creates providers on project load, on every clone and possibly off the
-main thread, so the constructor never blocks or shows UI. Without a cached
-COG the provider is an empty *placeholder* and a background download starts;
-ui/layers/raster.py reloads the layers when it is done. The placeholder is
-valid on purpose: an invalid layer makes QGIS show its "unavailable layers"
-dialog on project load.
+On the main thread the constructor never touches the network: without a
+cached COG the provider is an empty *placeholder*, and the UI downloads the
+COG while it is locked and then reloads the layer (ui/layers/sync.py).
+Opened in a worker thread (Processing), the provider downloads synchronously.
+The placeholder is valid on purpose: an invalid layer makes QGIS show its
+"unavailable layers" dialog on project load.
 """
 
+import threading
 from typing import Optional, Tuple
 
 from qgis.core import (
@@ -60,14 +61,14 @@ class KumoyRasterDataProvider(QgsRasterDataProvider):
         self.project_id, self.raster_id, self.raster_name = parse_uri(uri)
 
         if placeholder:
-            # A clone of a placeholder: the original already started the download
-            self._is_valid = True
+            self._is_valid = True  # a clone of a placeholder
             return
 
         if not local_cache.raster.is_cached(self.raster_id):
-            download.fetch_raster(self.raster_id, self.raster_name)
-            self._is_valid = True
-            return
+            if threading.current_thread() is threading.main_thread():
+                self._is_valid = True
+                return
+            download.download_raster(self.raster_id)
 
         self._gdal = QgsProviderRegistry.instance().createProvider(
             "gdal",
@@ -131,7 +132,7 @@ class KumoyRasterDataProvider(QgsRasterDataProvider):
         return self._gdal.sourceDataType(bandNo) if self._gdal else Qgis.DataType.Byte
 
     def xSize(self) -> int:
-        # 0 marks the placeholder for ui/layers/raster.py
+        # 0 marks the placeholder for ui/layers/sync.py
         return self._gdal.xSize() if self._gdal else 0
 
     def ySize(self) -> int:

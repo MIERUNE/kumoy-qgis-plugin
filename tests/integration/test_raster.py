@@ -75,19 +75,25 @@ def test_download_and_open(uploaded):
     assert ok and value == 5.0  # col 1, row 1
 
 
-def test_placeholder_downloads_in_background(uploaded):
-    """Opening an uncached raster never blocks: it downloads in a task."""
-    from plugin_dir.kumoy import download, local_cache
+def test_worker_thread_open_downloads(uploaded):
+    """Main thread: an empty placeholder, no network. Worker thread
+    (Processing): the open downloads the COG."""
+    from plugin_dir.kumoy import local_cache
     from plugin_dir.kumoy.raster_layer import create_raster_layer
+    from plugin_dir.kumoy.tasks import run_task
 
     wait_for_tasks()
     assert local_cache.raster.clear(uploaded.id)
-    ready = []
-    download.fetcher.ready.connect(ready.append)
-    try:
-        layer = create_raster_layer(uploaded)
-        assert layer.isValid()  # placeholder
-        wait_until(lambda: uploaded.id in ready, 60, "background download")
-        assert local_cache.raster.is_cached(uploaded.id)
-    finally:
-        download.fetcher.ready.disconnect(ready.append)
+    assert create_raster_layer(uploaded).dataProvider().xSize() == 0
+    assert not local_cache.raster.is_cached(uploaded.id)
+
+    results = []
+    run_task(
+        "open",
+        lambda t: create_raster_layer(uploaded).width(),
+        results.append,
+        results.append,
+    )
+    wait_until(lambda: results, 60, "worker open")
+    assert results == [4]
+    assert local_cache.raster.is_cached(uploaded.id)

@@ -59,7 +59,7 @@ class VectorItem(ResourceItem):
         return self.resource
 
     def create_layer(self):
-        # The layer syncs once added to the project (ui/layers/vector.py)
+        # The layer syncs once added to the project (ui/layers/sync.py)
         layer = vector_layer.create_vector_layer(self.resource)
         vector_layer.apply_pixel_based_style(layer)
         return layer

@@ -34,9 +34,9 @@ class SyncCounter:
 
 
 def _sync(layer) -> None:
-    from plugin_dir.ui.layers import vector as vector_layers
+    from plugin_dir.ui.layers import sync as layer_sync
 
-    vector_layers.sync_layers([layer])
+    layer_sync.sync_layers([layer])
 
 
 def _memory_layer():

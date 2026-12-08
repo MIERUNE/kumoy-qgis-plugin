@@ -100,8 +100,7 @@ def test_layers_recover_after_login(project, token, qgs_project, tmp_path):
     from plugin_dir.kumoy import api, local_cache, session
     from plugin_dir.kumoy.raster_layer import create_raster_layer
     from plugin_dir.kumoy.vector_layer import create_vector_layer
-    from plugin_dir.ui.layers import raster as raster_layers
-    from plugin_dir.ui.layers import vector as vector_layers
+    from plugin_dir.ui.layers import sync as layer_sync
 
     # A saved project with a Kumoy vector and raster
     source = _memory_layer()
@@ -123,8 +122,7 @@ def test_layers_recover_after_login(project, token, qgs_project, tmp_path):
     assert saved.write(project_file)
     del saved
 
-    vector_layers.register()
-    raster_layers.register()
+    layer_sync.register()
     try:
         # QGIS starts with the project before the session is loaded
         local_cache.vector.clear(vector_id)
@@ -150,8 +148,7 @@ def test_layers_recover_after_login(project, token, qgs_project, tmp_path):
         assert by_key["kumoyraster"].isValid()
     finally:
         session._token = token
-        vector_layers.unregister()
-        raster_layers.unregister()
+        layer_sync.unregister()
         wait_for_tasks()
         api.vector.delete_vector(vector_id)
         api.raster.delete_raster(raster_id)

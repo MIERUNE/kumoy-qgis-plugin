@@ -1,6 +1,6 @@
 """Kumoy vector provider: cache-first open, sync, editing.
 
-Syncs are started by ui/layers/vector.py (on add, after a commit, Sync Data),
+Syncs are started by ui/layers/sync.py (on add, after a commit, Sync Data),
 registered here for the test provider key.
 
 The API is replaced by an in-memory FakeServer patched onto
@@ -179,8 +179,7 @@ def env(_registered, qgis_app, tmp_path, monkeypatch):
     from plugin_dir.kumoy import api, constants, session
     from plugin_dir.kumoy.local_cache import vector as cache
     from plugin_dir.kumoy.provider import dataprovider
-    from plugin_dir.ui.layers import download_indicator
-    from plugin_dir.ui.layers import vector as vector_layers
+    from plugin_dir.ui.layers import sync as layer_sync
 
     root = tmp_path / "vectors"
     root.mkdir()
@@ -205,11 +204,9 @@ def env(_registered, qgis_app, tmp_path, monkeypatch):
     # Errors would go to the message bar
     reported = []
     monkeypatch.setattr(
-        vector_layers, "handle_api_error", lambda e, **kw: reported.append(e)
+        layer_sync, "handle_api_error", lambda e, **kw: reported.append(e)
     )
-    # No Layers panel unless a test sets one up (the stub iface has a mock)
-    monkeypatch.setattr(download_indicator, "iface", None)
-    vector_layers.register()
+    layer_sync.register()
 
     events = []
     ev = dataprovider.sync_events
@@ -245,10 +242,10 @@ def env(_registered, qgis_app, tmp_path, monkeypatch):
         # providers reload (QTimer 0)
         for _ in range(5):
             qgis_app.processEvents()
-        assert not vector_layers._busy and not vector_layers._pending
+        assert not layer_sync._busy and not layer_sync._pending
 
     def sync(*sync_layers):
-        vector_layers.sync_layers(sync_layers)
+        layer_sync.sync_layers(sync_layers)
         wait()
 
     def seed():
@@ -262,7 +259,7 @@ def env(_registered, qgis_app, tmp_path, monkeypatch):
         dp=dataprovider,
         events=events,
         reported=reported,
-        ui=vector_layers,
+        ui=layer_sync,
         new_layer=new_layer,
         open_layer=open_layer,
         open_layers=open_layers,
@@ -281,7 +278,7 @@ def env(_registered, qgis_app, tmp_path, monkeypatch):
             QgsProject.instance().removeMapLayer(layer.id())
     for signal, handler in handlers:
         signal.disconnect(handler)
-    vector_layers.unregister()
+    layer_sync.unregister()
 
 
 def _names(layer):
@@ -344,7 +341,7 @@ class TestOpen:
     ):
         from plugin_dir.kumoy import constants
         from plugin_dir.kumoy.api.error import UnauthorizedError
-        from plugin_dir.ui.layers import vector as vector_layers
+        from plugin_dir.ui.layers import sync as layer_sync
 
         monkeypatch.setattr(constants, "DATA_PROVIDER_KEY", TEST_KEY)
         env.server.add_row(1, name="a")
@@ -353,7 +350,7 @@ class TestOpen:
         assert not layer.isValid()
 
         env.server.error = None  # logged in now
-        vector_layers.sync_open_layers()
+        layer_sync.sync_open_layers()
         env.wait()
 
         assert layer.isValid()
@@ -571,14 +568,14 @@ class TestSync:
             env.server.gate.set()
 
         QTimer.singleShot(1000, click_cancel)  # the dialog shows after 300 ms
-        layer = env.open_layer()
+        env.open_layer()
         env.wait()
 
         assert env.server.gate.is_set()
         assert "get_features" not in env.server.names()
-        assert layer.featureCount() == 0
         assert env.reported == []
-        assert env.ui._errors[VID] == "Canceled"
+        # Canceled before any data: the add is undone
+        assert QgsProject.instance().mapLayers() == {}
 
     def test_source_snapshot_survives_cache_swap(self, env):
         from plugin_dir.kumoy.api.error import AppError
@@ -903,38 +900,20 @@ class TestEditDuringSync:
         assert _names(race.layer) == {1: "c"}
 
 
-class TestDownloadIndicator:
-    """ui/layers/vector.py: a layer left empty says why and retries."""
+class TestFirstDownloadFails:
+    def test_added_layer_without_data_is_removed(self, env):
+        from plugin_dir.kumoy.api.error import NetworkError
 
-    @pytest.fixture
-    def panel(self, env, monkeypatch):
-        from qgis.core import QgsLayerTreeModel
-        from qgis.gui import QgsLayerTreeView
+        env.server.add_row(1, name="a")
+        env.dp.prime_vector(env.server.detail())  # open without a request
+        env.server.error = NetworkError("offline")
+        env.open_layer()
+        env.wait()
 
-        from plugin_dir.ui.layers import download_indicator
+        assert env.reported
+        assert QgsProject.instance().mapLayers() == {}
 
-        # A real layer tree view bound to the project, as in QGIS
-        view = QgsLayerTreeView()
-        # Parented to the view: a model owned by a temporary Python wrapper
-        # is freed while the view still uses it (crashes on Qt6)
-        model = QgsLayerTreeModel(QgsProject.instance().layerTreeRoot(), view)
-        view.setModel(model)
-        monkeypatch.setattr(
-            download_indicator,
-            "iface",
-            types.SimpleNamespace(layerTreeView=lambda: view),
-        )
-        yield types.SimpleNamespace(view=view, model=model)
-
-    def _tooltips(self, panel, layer):
-        node = QgsProject.instance().layerTreeRoot().findLayer(layer.id())
-        return [
-            i.toolTip()
-            for i in panel.view.indicators(node)
-            if i.property("kumoyDownloadIndicator")
-        ]
-
-    def test_layer_with_cache_gets_none(self, env, panel):
+    def test_layer_with_cache_stays(self, env):
         from plugin_dir.kumoy.api.error import NetworkError
 
         env.server.add_row(1, name="a")
@@ -942,24 +921,6 @@ class TestDownloadIndicator:
         env.server.error = NetworkError("offline")
         layer = env.open_layer()
         env.wait()
+
         assert env.reported  # the sync failed, but the cache is shown
-        assert self._tooltips(panel, layer) == []
-
-    def test_failed_download_tells_why_and_retries_on_click(self, env, panel):
-        from plugin_dir.kumoy.api.error import NetworkError
-        from plugin_dir.ui.layers import download_indicator
-
-        env.server.add_row(1, name="a")
-        env.dp.prime_vector(env.server.detail())  # open without a request
-        env.server.error = NetworkError("offline")
-        layer = env.open_layer()
-        env.wait()
-
-        (text,) = self._tooltips(panel, layer)
-        assert "empty" in text and "offline" in text and "retry" in text
-
-        env.server.error = None
-        download_indicator._on_clicked(layer.id())
-        env.wait()
-        assert self._tooltips(panel, layer) == []
         assert _names(layer) == {1: "a"}

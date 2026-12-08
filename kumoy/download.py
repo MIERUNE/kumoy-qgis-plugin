@@ -2,20 +2,18 @@
 
 The transfer functions block and belong in a worker thread (kumoy.tasks):
 they wait on a local QEventLoop, which on the main thread would re-enter the
-UI. `fetch_raster` is the non-blocking entry point for the main thread.
+UI.
 """
 
-from typing import Callable, Dict, List, Optional
+from typing import Optional
 
 from qgis.core import QgsNetworkAccessManager
-from qgis.PyQt.QtCore import QCoreApplication, QFile, QObject, QUrl, pyqtSignal
+from qgis.PyQt.QtCore import QFile, QUrl
 from qgis.PyQt.QtNetwork import QNetworkRequest
 
-from .. import i18n
 from ..pyqt_version import Q_IODEVICE_OPEN_MODE, Q_NETWORK_REQUEST_ATTRIBUTE
 from . import api, local_cache
-from .tasks import Canceled, run_task
-from .shared import shared
+from .tasks import Canceled
 from .upload.presigned import (
     IsCanceledCallback,
     ProgressCallback,
@@ -88,76 +86,3 @@ def download_raster(
     part_path = local_cache.raster.new_part_path(raster_id)
     download_to_file(url, part_path, progress_callback, is_canceled)
     return local_cache.raster.commit(raster_id, part_path)
-
-
-# Set on download tasks: the ID of the raster they download
-TASK_RASTER_ID_PROPERTY = "kumoyRasterId"
-
-
-class RasterFetcher(QObject):
-    """Background downloads into the cache, at most one task per raster."""
-
-    # The raster's COG is now cached
-    ready = pyqtSignal(str)
-    # (raster_id, raster_name, exception); not emitted on cancel
-    failed = pyqtSignal(str, str, object)
-    # Requests from any thread are queued to the main thread, where the task
-    # bookkeeping and callbacks live
-    _request = pyqtSignal(str, str, object)
-
-    def __init__(self) -> None:
-        super().__init__()
-        app = QCoreApplication.instance()
-        if app is not None:
-            self.moveToThread(app.thread())
-        self._waiting: Dict[str, List[Callable[[], None]]] = {}
-        self._request.connect(self._fetch)
-
-    def _fetch(
-        self, raster_id: str, name: str, on_ready: Optional[Callable[[], None]]
-    ) -> None:
-        if local_cache.raster.is_cached(raster_id):
-            if on_ready is not None:
-                on_ready()
-            return
-        if raster_id in self._waiting:
-            if on_ready is not None:
-                self._waiting[raster_id].append(on_ready)
-            return
-        self._waiting[raster_id] = [on_ready] if on_ready is not None else []
-
-        def succeeded(_path: str) -> None:
-            callbacks = self._waiting.pop(raster_id, [])
-            self.ready.emit(raster_id)
-            for callback in callbacks:
-                callback()
-
-        task = run_task(
-            i18n.tr("Downloading raster '{}'").format(name),
-            lambda t: download_raster(raster_id, t.setProgress, t.isCanceled),
-            succeeded,
-            lambda e: self.failed.emit(raster_id, name, e),
-            can_cancel=True,
-            # Lets the UI follow the download (ui/layers/raster.py) without
-            # a signal here: this object is shared across plugin reloads
-            properties={TASK_RASTER_ID_PROPERTY: raster_id},
-        )
-        # Canceled and failed tasks never call succeeded(); forget them so the
-        # next request starts a new download
-        task.taskTerminated.connect(lambda: self._waiting.pop(raster_id, None))
-
-
-fetcher = shared("raster_fetcher", RasterFetcher)
-
-
-def fetch_raster(
-    raster_id: str, raster_name: str, on_ready: Optional[Callable[[], None]] = None
-) -> None:
-    """Make sure the raster gets cached, downloading it in a QgsTask.
-
-    Callable from any thread; never blocks. `on_ready` runs on the main thread
-    once the COG is cached (right away when it already is). Concurrent requests
-    share one download. Outcomes are also broadcast by `fetcher.ready` /
-    `fetcher.failed`; cancel is silent.
-    """
-    fetcher._request.emit(raster_id, raster_name, on_ready)

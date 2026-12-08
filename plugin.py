@@ -26,8 +26,7 @@ from .ui.browser.gui_provider import KumoyDataItemGuiProvider
 from .ui.browser.root import DataItemProvider, current_project
 from .ui.dialog_login import open_login_dialog
 from .ui.icons import MAIN_ICON
-from .ui.layers import raster as raster_layers
-from .ui.layers import vector as vector_layers
+from .ui.layers import sync as layer_sync
 from .ui.layers.convert import on_convert_layer_clicked
 from .ui.layers.indicators import update_kumoy_indicator
 
@@ -70,8 +69,7 @@ class KumoyPlugin:
         QgsApplication.processingRegistry().addProvider(self.processing_provider)
 
         project_storage.register()
-        raster_layers.register()
-        vector_layers.register()
+        layer_sync.register()
         session.add_listener(_on_session_changed)
 
         self.iface.layerTreeView().contextMenuAboutToShow.connect(
@@ -128,30 +126,25 @@ class KumoyPlugin:
             return
         provider = layer.dataProvider()
 
+        # Rasters only while their COG is missing: they never change
+        if provider.name() == DATA_PROVIDER_KEY or layer_sync.needs_sync(layer):
+            sync_action = QAction(MAIN_ICON, i18n.tr("Sync Data"), menu)
+            sync_action.setIconVisibleInMenu(True)
+            # All selected Kumoy layers at once: they sync in parallel
+            selected = self.iface.layerTreeView().selectedLayers()
+            if layer.id() not in {lyr.id() for lyr in selected}:
+                selected = [layer]
+            layers = [lyr for lyr in selected if layer_sync.needs_sync(lyr)]
+            sync_action.triggered.connect(lambda: layer_sync.sync_layers(layers))
+            sync_action.setEnabled(bool(layers))
+            self._insert_action_after_last_separator(menu, sync_action)
+            return
+
         if isinstance(layer, QgsVectorLayer):
-            if provider.name() == DATA_PROVIDER_KEY:
-                sync_action = QAction(MAIN_ICON, i18n.tr("Sync Data"), menu)
-                sync_action.setIconVisibleInMenu(True)
-                # All selected Kumoy vectors at once: they sync in parallel
-                selected = self.iface.layerTreeView().selectedLayers()
-                if layer.id() not in {lyr.id() for lyr in selected}:
-                    selected = [layer]
-                layers = [
-                    lyr
-                    for lyr in selected
-                    if isinstance(lyr, QgsVectorLayer)
-                    and lyr.providerType() == DATA_PROVIDER_KEY
-                    and lyr.isValid()
-                    and not lyr.isEditable()
-                ]
-                sync_action.triggered.connect(lambda: vector_layers.sync_layers(layers))
-                sync_action.setEnabled(bool(layers))
-                self._insert_action_after_last_separator(menu, sync_action)
-                return
             label = i18n.tr("Convert to Kumoy Vector")
         elif isinstance(layer, QgsRasterLayer):
-            # Kumoy rasters are immutable: no sync. Conversion reads the
-            # source with GDAL, so remote rasters (WMS/XYZ/...) are excluded
+            # Conversion reads the source with GDAL, so remote rasters
+            # (WMS/XYZ/...) are excluded
             if provider.name() != "gdal":
                 return
             label = i18n.tr("Convert to Kumoy Raster")
@@ -208,8 +201,7 @@ class KumoyPlugin:
             QgsApplication.processingRegistry().removeProvider(self.processing_provider)
 
         project_storage.unregister()
-        raster_layers.unregister()
-        vector_layers.unregister()
+        layer_sync.unregister()
         session.remove_listener(_on_session_changed)
 
         project = QgsProject.instance()

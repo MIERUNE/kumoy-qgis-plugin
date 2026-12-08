@@ -16,9 +16,9 @@ def raster_uri(raster: Raster) -> str:
 def create_raster_layer(raster: Raster) -> QgsRasterLayer:
     """Layer for `raster`. Never blocks.
 
-    When the COG is not cached yet the layer starts empty while it downloads
-    in the background (see the provider); callers that want a complete layer
-    cache first (ui/layers/raster.add_raster_to_map, download.download_raster).
+    When the COG is not cached yet the layer starts empty (see the provider):
+    added to the project it gets downloaded (ui/layers/sync.py), or call
+    download.download_raster first.
     """
     layer = QgsRasterLayer(
         raster_uri(raster), raster.name, constants.RASTER_DATA_PROVIDER_KEY

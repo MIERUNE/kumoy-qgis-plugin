@@ -6,7 +6,7 @@ Lifecycle:
   needs the fields synchronously); the layer is empty and read-only until
   the features are downloaded.
 - The provider never syncs by itself: the UI runs `sync_now` while it is
-  locked (ui/layers/vector.py), so no sync races the user's edits. Opened in
+  locked (ui/layers/sync.py), so no sync races the user's edits. Opened in
   a worker thread (Processing), the provider downloads synchronously.
 - When a sync of the vector finishes, every provider of it reopens the cache
   and refreshes its layers (fields, attribute tables, canvas).
@@ -359,7 +359,7 @@ class KumoyDataProvider(QgsVectorDataProvider):
             try:
                 if _is_main_thread():
                     # The UI downloads the features once the layer is added
-                    # (ui/layers/vector.py); until then it is empty
+                    # (ui/layers/sync.py); until then it is empty
                     self._vector = primed or api.vector.get_vector(self._vector_id)
                     self._set_columns(self._vector.columns)
                 else:

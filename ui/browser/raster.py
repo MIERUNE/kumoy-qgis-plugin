@@ -5,7 +5,6 @@ from qgis.PyQt.QtWidgets import QAction, QMenu
 from ... import i18n
 from ...kumoy import api, constants, local_cache, raster_layer
 from ..icons import BROWSER_RASTER_ICON
-from ..layers.raster import add_raster_to_map
 from .utils import ResourceItem, ResourceRoot
 
 
@@ -39,10 +38,8 @@ class RasterItem(ResourceItem):
         return raster_layer.raster_uri(raster)
 
     def create_layer(self):
-        # The helper adds the layer itself (a placeholder that fills in once
-        # the COG is downloaded), so there is nothing to return here
-        add_raster_to_map(self.resource)
-        return None
+        # Empty until its COG is downloaded once added (ui/layers/sync.py)
+        return raster_layer.create_raster_layer(self.resource)
 
     @staticmethod
     def texts() -> Dict[str, str]:
