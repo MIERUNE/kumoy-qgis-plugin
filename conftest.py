@@ -27,6 +27,15 @@ _plugin_root_str = str(_plugin_root)
 sys.path[:] = [p for p in sys.path if p not in (_plugin_root_str, "")]
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _auth_master_password(qgis_app):
+    # No keychain in CI: storing a token would otherwise block on the master
+    # password prompt
+    from qgis.core import QgsApplication
+
+    QgsApplication.authManager().setMasterPassword("test", True)
+
+
 @pytest.fixture(scope="session")
 def qgis_plugin_path(qgis_app):
     """Add QGIS's built-in plugin directory to sys.path.
