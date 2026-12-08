@@ -35,13 +35,13 @@ QGIS向けクラウドサービス「Kumoy」を利用するためのプラグ�
   - `kumoy/session.py` — セッショントークン。QGIS認証DBに暗号化保存（マスターパスワード必須、保存できなければメモリのみ）。ワーカースレッドはメモリ上のコピーを読むだけ
   - `kumoy/auth_manager.py` — OAuth Device Authorization Flow（非同期）
   - `kumoy/settings_manager.py` — 秘密でない設定（選択中のorganization/project、カスタムサーバURL）
-  - `kumoy/provider/` — データプロバイダ。キャッシュがあれば通信せず即座に開き、同期はバックグラウンド（`sync_events` シグナルで通知）
+  - `kumoy/provider/` — データプロバイダ。キャッシュがあれば通信せず即座に開く。ベクターは自分では同期せず、UIがロックした状態で `sync_now` を呼ぶ（完了は `sync_events` で通知）。ラスターのダウンロードはバックグラウンド
   - `kumoy/local_cache/` — ローカルキャッシュ（純粋なファイル操作のみ）。ベクターはGPKG内に同期状態を持ち、再構築は新ファイル＋差し替え
   - `kumoy/map_project.py` — マップ（QGISプロジェクト）のシリアライズとURI（`kumoy:<map id>`）
 - `ui/` — PyQt UI（ダイアログ、ブラウザパネル、レイヤーUI、共通エラーハンドラ等）
   - `ui/project_storage.py` — マップの保存・読み込み。`QgsProjectStorage`（type `kumoy`）としてQGIS標準の開く/保存に乗せる
   - `ui/account_actions.py` — セッション開始・ログアウト・設定リセット（ログアウトはここだけ）
-  - `ui/layers/` — 地図上のKumoyレイヤーの扱い（レイヤー変換、ラスターのダウンロード後リロード、ベクター同期失敗の通知）
+  - `ui/layers/` — 地図上のKumoyレイヤーの扱い（レイヤー変換、ラスターのダウンロード後リロード、ベクター同期）。ベクター同期は追加時・コミット後・Sync Data・ログイン時に、モーダルダイアログで並列実行し一括キャンセルできる（プロジェクト読み込み中は読み込み後にまとめて）
   - `ui/error_handler.py` — 共通APIエラーハンドラ（どのスレッドからも呼べる。表示はメインスレッドへ回す）
 - `processing/` — QGIS Processing アルゴリズム。ツールボックスの階層とディレクトリを一致させる（グループ = ディレクトリ、1ツール = 1モジュール。補助モジュールを持つツールはパッケージにする）。`initAlgorithm()` では通信しない（起動時にも呼ばれるため）
   - `processing/base.py` — リソース操作系アルゴリズムの基底クラスとグループ名

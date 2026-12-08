@@ -1,4 +1,7 @@
-"""Kumoy vector provider: cache-first open, background sync, editing.
+"""Kumoy vector provider: cache-first open, sync, editing.
+
+Syncs are started by ui/layers/vector.py (on add, after a commit, Sync Data),
+registered here for the test provider key.
 
 The API is replaced by an in-memory FakeServer patched onto
 kumoy.api.qgis_vector / kumoy.api.vector.
@@ -51,6 +54,7 @@ class FakeServer:
         self.date = datetime(2026, 11, 17, 12, 0, 0, tzinfo=timezone.utc)
         self.pending_diff = ([], [])
         self.gate = None  # threading.Event: hold syncs until set
+        self.before_fetch = None  # called by each sync before its first request
 
     def add_row(self, x, **props):
         fid = self.next_id
@@ -69,11 +73,11 @@ class FakeServer:
     def names(self):
         return [c[0] for c in self.calls]
 
-    def detail(self):
+    def detail(self, vector_id=VID):
         from plugin_dir.kumoy.api.models import VectorDetail
 
         return VectorDetail(
-            id=VID,
+            id=vector_id,
             name="vec",
             type=self.type,
             projectId="p1",
@@ -91,13 +95,15 @@ class FakeServer:
     # --- patched API ---
     def get_vector(self, vector_id):
         self._call("get_vector", vector_id)
-        return self.detail()
+        return self.detail(vector_id)
 
     def get_vector_and_server_time(self, vector_id):
+        if self.before_fetch is not None:
+            self.before_fetch()
         if self.gate is not None:
             self.gate.wait(10)
         self._call("get_vector_and_server_time", vector_id)
-        return self.detail(), self.date
+        return self.detail(vector_id), self.date
 
     def get_features(self, vector_id, after_id=None):
         from plugin_dir.kumoy.provider import dataprovider
@@ -170,9 +176,11 @@ def _registered(qgis_app, qgis_plugin_path):
 
 @pytest.fixture
 def env(_registered, qgis_app, tmp_path, monkeypatch):
-    from plugin_dir.kumoy import api, session
+    from plugin_dir.kumoy import api, constants, session
     from plugin_dir.kumoy.local_cache import vector as cache
     from plugin_dir.kumoy.provider import dataprovider
+    from plugin_dir.ui.layers import download_indicator
+    from plugin_dir.ui.layers import vector as vector_layers
 
     root = tmp_path / "vectors"
     root.mkdir()
@@ -193,10 +201,19 @@ def env(_registered, qgis_app, tmp_path, monkeypatch):
         monkeypatch.setattr(api.qgis_vector, name, getattr(server, name))
     monkeypatch.setattr(api.vector, "get_vector", server.get_vector)
 
+    monkeypatch.setattr(constants, "DATA_PROVIDER_KEY", TEST_KEY)
+    # Errors would go to the message bar
+    reported = []
+    monkeypatch.setattr(
+        vector_layers, "handle_api_error", lambda e, **kw: reported.append(e)
+    )
+    # No Layers panel unless a test sets one up (the stub iface has a mock)
+    monkeypatch.setattr(download_indicator, "iface", None)
+    vector_layers.register()
+
     events = []
     ev = dataprovider.sync_events
     handlers = [
-        (ev.sync_started, lambda v: events.append(("started", v))),
         (ev.sync_finished, lambda v: events.append(("finished", v))),
         (ev.sync_failed, lambda v, m, e: events.append(("failed", v, m, e))),
     ]
@@ -204,23 +221,35 @@ def env(_registered, qgis_app, tmp_path, monkeypatch):
         signal.connect(handler)
     layers = []
 
-    def open_layer(subset=""):
-        uri = f"project_id=p1;vector_id={VID};vector_name=vec;vector_type=POINT;"
+    def new_layer(subset="", vector_id=VID):
+        uri = f"project_id=p1;vector_id={vector_id};vector_name=vec;vector_type=POINT;"
         if subset:
             uri += f"subset={subset}"
         layer = QgsVectorLayer(uri, "vec", TEST_KEY)
         layers.append(layer)
+        return layer
+
+    def open_layer(subset=""):
+        layer = new_layer(subset)
         QgsProject.instance().addMapLayer(layer)
         return layer
 
+    def open_layers(*vector_ids):
+        """Added in one go, as by a multi-selection in the Browser."""
+        added = [new_layer(vector_id=v) for v in vector_ids]
+        QgsProject.instance().addMapLayers(added)
+        return added
+
     def wait():
-        deadline = time.time() + 20
-        while dataprovider._running and time.time() < deadline:
+        # The UI syncs from a QTimer 0 and blocks until done; then the
+        # providers reload (QTimer 0)
+        for _ in range(5):
             qgis_app.processEvents()
-            time.sleep(0.005)
-        assert not dataprovider._running, "sync did not finish"
-        for _ in range(3):  # deferred reloads (QTimer 0)
-            qgis_app.processEvents()
+        assert not vector_layers._busy and not vector_layers._pending
+
+    def sync(*sync_layers):
+        vector_layers.sync_layers(sync_layers)
+        wait()
 
     def seed():
         """Fill the cache like a previous session did."""
@@ -232,22 +261,27 @@ def env(_registered, qgis_app, tmp_path, monkeypatch):
         cache=cache,
         dp=dataprovider,
         events=events,
+        reported=reported,
+        ui=vector_layers,
+        new_layer=new_layer,
         open_layer=open_layer,
+        open_layers=open_layers,
         wait=wait,
+        sync=sync,
         seed=seed,
         root=root,
     )
     server.error = server.diff_error = None
     wait()
     events.clear()
-    for layer in layers:
-        if layer.isValid() and layer.id() in QgsProject.instance().mapLayers():
+    for layer in QgsProject.instance().mapLayers().values():
+        if layer.providerType() == TEST_KEY:
             if layer.isEditable():
                 layer.rollBack()
             QgsProject.instance().removeMapLayer(layer.id())
     for signal, handler in handlers:
         signal.disconnect(handler)
-    dataprovider._rerun.clear()
+    vector_layers.unregister()
 
 
 def _names(layer):
@@ -265,13 +299,13 @@ class TestOpen:
         assert "get_vector" not in env.server.names()
         assert _names(layer) == {1: "a"}
         assert layer.fields().names() == ["kumoy_id", "name"]
-        assert ("started", VID) in env.events  # background sync follows
-        env.wait()
+        env.wait()  # the sync after adding it
+        assert env.server.names() == ["get_vector_and_server_time", "get_diff"]
 
-    def test_first_open_downloads_in_background(self, env):
+    def test_first_open_downloads_once_added(self, env):
         env.server.add_row(1, name="a")
 
-        layer = env.open_layer()
+        layer = env.new_layer()
 
         assert layer.isValid()
         assert env.server.names()[0] == "get_vector"  # the one blocking call
@@ -280,6 +314,7 @@ class TestOpen:
         changed = []
         layer.dataChanged.connect(lambda: changed.append(1))
 
+        QgsProject.instance().addMapLayer(layer)
         env.wait()
 
         assert changed
@@ -301,6 +336,8 @@ class TestOpen:
         assert not layer.isValid()
         assert "offline" in layer.dataProvider().error().message()
         assert env.events[-1][0] == "failed"
+        env.wait()
+        assert len(env.reported) == 1  # reported once the read is over
 
     def test_login_recreates_layers_that_failed_while_logged_out(
         self, env, monkeypatch
@@ -344,14 +381,12 @@ class TestOpen:
 
         assert layer.isValid()
         assert _names(layer) == {1: "a"}
-        failed = [e for e in env.events if e[0] == "failed"]
-        assert failed and failed[0][1] == VID and "offline" in failed[0][2]
-        assert isinstance(failed[0][3], NetworkError)
+        assert len(env.reported) == 1
+        assert isinstance(env.reported[0], NetworkError)
 
     def test_layers_of_one_vector_share_one_sync(self, env):
         env.seed()
-        env.open_layer()
-        env.open_layer()
+        env.open_layers(VID, VID)
         env.wait()
         assert env.server.names().count("get_vector_and_server_time") == 1
 
@@ -406,7 +441,7 @@ class TestSync:
         env.server.rows.pop(2)
         env.server.add_row(3, name="c")
         env.server.pending_diff = ([1, 3], [2])
-        layer.dataProvider().sync()
+        env.sync(layer)
         env.wait()
 
         assert _names(layer) == {1: "A", 3: "c"}
@@ -423,7 +458,7 @@ class TestSync:
 
         env.server.add_row(2, name="b")
         env.server.diff_error = AppError("Application Error", "MAX_DIFF_COUNT_EXCEEDED")
-        layer.dataProvider().sync()
+        env.sync(layer)
         env.wait()
 
         assert env.cache.open_cache(VID).path != old_path
@@ -472,7 +507,7 @@ class TestSync:
 
         env.server.columns = [Column("n", "integer")]
         env.server.add_row(2, n=6)
-        layer.dataProvider().sync()
+        env.sync(layer)
         env.wait()
 
         assert layer.fields().names() == ["kumoy_id", "n"]
@@ -484,17 +519,59 @@ class TestSync:
             == "n"
         )
 
-    def test_cancel_is_reported_as_canceled(self, env):
-        from plugin_dir.kumoy.tasks import Canceled
-
-        env.seed()
-        env.server.gate = threading.Event()
-        env.dp.sync_vector(VID)
-        env.dp._running[VID].cancel()
-        env.server.gate.set()
+    def test_vectors_sync_in_parallel(self, env):
+        env.server.add_row(1, name="a")
+        # Each sync waits here for the other: they fail unless concurrent
+        env.server.before_fetch = threading.Barrier(2, timeout=10).wait
+        a, b = env.open_layers(VID, "v2")
         env.wait()
-        failed = [e for e in env.events if e[0] == "failed"]
-        assert len(failed) == 1 and isinstance(failed[0][3], Canceled)
+        assert env.reported == []
+        assert _names(a) == _names(b) == {1: "a"}
+
+    def test_project_read_syncs_its_layers_together_after_the_read(self, env, tmp_path):
+        env.server.add_row(1, name="a")
+        env.open_layers(VID, "v2")
+        env.wait()
+        path = str(tmp_path / "two.qgs")
+        assert QgsProject.instance().write(path)
+        QgsProject.instance().clear()
+        env.server.calls.clear()
+
+        # Fails unless both syncs run in one parallel batch
+        env.server.before_fetch = threading.Barrier(2, timeout=10).wait
+        assert QgsProject.instance().read(path)
+        env.wait()
+
+        assert env.reported == []
+        assert env.server.names().count("get_vector_and_server_time") == 2
+        layers = QgsProject.instance().mapLayers().values()
+        assert [_names(layer) for layer in layers] == [{1: "a"}, {1: "a"}]
+
+    def test_cancel_stops_the_syncs_quietly(self, env):
+        from qgis.PyQt.QtCore import QTimer
+        from qgis.PyQt.QtWidgets import QApplication, QProgressDialog, QPushButton
+
+        env.server.add_row(1, name="a")
+        env.server.gate = threading.Event()
+
+        def click_cancel():
+            (dialog,) = [
+                w
+                for w in QApplication.topLevelWidgets()
+                if isinstance(w, QProgressDialog) and w.isVisible()
+            ]
+            dialog.findChild(QPushButton).click()
+            env.server.gate.set()
+
+        QTimer.singleShot(1000, click_cancel)  # the dialog shows after 300 ms
+        layer = env.open_layer()
+        env.wait()
+
+        assert env.server.gate.is_set()
+        assert "get_features" not in env.server.names()
+        assert layer.featureCount() == 0
+        assert env.reported == []
+        assert env.ui._errors[VID] == "Canceled"
 
     def test_source_snapshot_survives_cache_swap(self, env):
         from plugin_dir.kumoy.api.error import AppError
@@ -507,7 +584,7 @@ class TestSync:
 
         env.server.add_row(2, name="b")
         env.server.diff_error = AppError("x", "MAX_DIFF_COUNT_EXCEEDED")
-        layer.dataProvider().sync()
+        env.sync(layer)
         env.wait()
 
         assert [f["name"] for f in source.getFeatures(QgsFeatureRequest())] == ["a"]
@@ -581,7 +658,9 @@ class TestEdit:
         # Visible at once with the server ids, before any sync
         assert _names(layer) == {1: "a", 2: "m", 3: "z"}
         assert layer.getFeature(2)["kumoy_id"] == 2
-        env.wait()
+        assert "get_diff" not in env.server.names()
+        env.wait()  # the sync after the commit
+        assert "get_diff" in env.server.names()
         assert _names(layer) == {1: "a", 2: "m", 3: "z"}
 
     def test_incompatible_geometry_fails_clearly(self, env, layer):
@@ -638,8 +717,7 @@ class TestEdit:
         env.wait()  # the count is refreshed once control returns to the event loop
         assert layer.featureCount() == 0
 
-    def test_add_attribute_then_values_after_rebuild(self, env, layer, qgis_app):
-        env.server.gate = threading.Event()
+    def test_add_attribute_then_values_after_rebuild(self, env, layer):
         assert layer.startEditing()
         assert layer.addAttribute(QgsField("score", QMetaType.Type.LongLong))
         # No length: differs from the 255 the provider reports for strings,
@@ -653,11 +731,12 @@ class TestEdit:
             ("score", "integer"),
             ("memo", "string"),
         ]
-        for _ in range(5):  # deferred reload while the sync still runs
-            qgis_app.processEvents()
         assert layer.fields().names() == ["kumoy_id", "name", "score", "memo"]
         assert layer.getFeature(1)["name"] == "a"
-        env.server.gate.set()
+        # The deferred reload runs before the sync after the commit: it must
+        # keep the new fields although the cache still has the old schema
+        layer.dataProvider()._reload_if_pending()
+        assert layer.fields().names() == ["kumoy_id", "name", "score", "memo"]
         env.wait()  # schema changed -> rebuild
         assert layer.fields().names() == ["kumoy_id", "name", "score", "memo"]
         assert layer.getFeature(1)["score"] == 42
@@ -723,7 +802,10 @@ def _pump_until(condition, timeout=10.0):
 
 class TestEditDuringSync:
     """A commit that lands while a sync is between fetching and writing must
-    not be overwritten by the older data that sync fetched."""
+    not be overwritten by the older data that sync fetched.
+
+    The UI is locked while it syncs, but a sync in a worker thread (a layer
+    opened by Processing) can still overlap a commit."""
 
     @pytest.fixture
     def race(self, env, monkeypatch):
@@ -766,12 +848,14 @@ class TestEditDuringSync:
         env.dp.sync_events.sync_finished.connect(record)
 
         def commit_during_sync(value):
-            layer.dataProvider().sync()
+            worker = threading.Thread(target=env.dp.sync_now, args=(VID,))
+            worker.start()
             _pump_until(state.fetched.is_set)
             layer.startEditing()
             layer.changeAttributeValue(1, layer.fields().indexOf("name"), value)
             assert layer.commitChanges(), layer.commitErrors()
             state.proceed.set()
+            worker.join(10)
             env.wait()
 
         state.commit_during_sync = commit_during_sync
@@ -813,16 +897,14 @@ class TestEditDuringSync:
 
 
 class TestDownloadIndicator:
-    """ui/layers/vector.py: the Layers panel shows a first download."""
+    """ui/layers/vector.py: a layer left empty says why and retries."""
 
     @pytest.fixture
     def panel(self, env, monkeypatch):
         from qgis.core import QgsLayerTreeModel
         from qgis.gui import QgsLayerTreeView
 
-        from plugin_dir.kumoy import constants
         from plugin_dir.ui.layers import download_indicator
-        from plugin_dir.ui.layers import vector as vector_layers
 
         # A real layer tree view bound to the project, as in QGIS
         view = QgsLayerTreeView()
@@ -835,18 +917,7 @@ class TestDownloadIndicator:
             "iface",
             types.SimpleNamespace(layerTreeView=lambda: view),
         )
-        monkeypatch.setattr(constants, "DATA_PROVIDER_KEY", TEST_KEY)
-        vector_layers.register()
-        yield types.SimpleNamespace(view=view, model=model, module=vector_layers)
-        vector_layers.unregister()
-
-    def _icons(self, panel, layer):
-        node = QgsProject.instance().layerTreeRoot().findLayer(layer.id())
-        return [
-            i.icon()
-            for i in panel.view.indicators(node)
-            if i.property("kumoyDownloadIndicator")
-        ]
+        yield types.SimpleNamespace(view=view, model=model)
 
     def _tooltips(self, panel, layer):
         node = QgsProject.instance().layerTreeRoot().findLayer(layer.id())
@@ -856,46 +927,20 @@ class TestDownloadIndicator:
             if i.property("kumoyDownloadIndicator")
         ]
 
-    def test_first_download_shows_progress_until_done(self, env, panel, monkeypatch):
-        from plugin_dir.kumoy.provider import dataprovider
-
-        monkeypatch.setattr(dataprovider, "FEATURES_PAGE_SIZE", 1)
-        for i in range(4):
-            env.server.add_row(i, name=str(i))
-        env.server.gate = threading.Event()  # hold the download
-
-        layer = env.open_layer()
-        _pump_until(lambda: self._tooltips(panel, layer))
-        assert "Downloading from Kumoy: 0%" in self._tooltips(panel, layer)[0]
-        empty_gauge = self._icons(panel, layer)[0].pixmap(48, 48).toImage()
-
-        seen = set()
-
-        gauges = []
-
-        def progressed():
-            seen.update(self._tooltips(panel, layer))
-            gauges.extend(i.pixmap(48, 48).toImage() for i in self._icons(panel, layer))
-            return any("Downloading from Kumoy: 7" in t for t in seen)
-
-        env.server.gate.set()
-        _pump_until(lambda: progressed() or not env.dp._running)
-        env.wait()
-
-        assert any("%" in t and "0%" not in t for t in seen)  # it moved
-        assert any(g != empty_gauge for g in gauges)  # and the gauge with it
-        assert self._tooltips(panel, layer) == []  # gone once the data is there
-        assert _names(layer)
-
     def test_layer_with_cache_gets_none(self, env, panel):
+        from plugin_dir.kumoy.api.error import NetworkError
+
         env.server.add_row(1, name="a")
         env.seed()
+        env.server.error = NetworkError("offline")
         layer = env.open_layer()
         env.wait()
+        assert env.reported  # the sync failed, but the cache is shown
         assert self._tooltips(panel, layer) == []
 
-    def test_failed_download_tells_why_and_cancel_is_silent(self, env, panel):
+    def test_failed_download_tells_why_and_retries_on_click(self, env, panel):
         from plugin_dir.kumoy.api.error import NetworkError
+        from plugin_dir.ui.layers import download_indicator
 
         env.server.add_row(1, name="a")
         env.dp.prime_vector(env.server.detail())  # open without a request
@@ -904,14 +949,10 @@ class TestDownloadIndicator:
         env.wait()
 
         (text,) = self._tooltips(panel, layer)
-        assert "failed" in text and "offline" in text and "retry" in text
+        assert "empty" in text and "offline" in text and "retry" in text
 
-        # Retrying shows the progress again; canceling removes the indicator
         env.server.error = None
-        env.server.gate = threading.Event()
-        layer.dataProvider().sync()
-        _pump_until(lambda: "Downloading" in "".join(self._tooltips(panel, layer)))
-        env.dp.running_sync(env.dp.decode_uri(layer.source())["vector_id"]).cancel()
-        env.server.gate.set()
+        download_indicator._on_clicked(layer.id())
         env.wait()
         assert self._tooltips(panel, layer) == []
+        assert _names(layer) == {1: "a"}

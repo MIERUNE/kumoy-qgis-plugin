@@ -1,4 +1,4 @@
-"""Vector round trip: upload tool, provider, edits, background sync."""
+"""Vector round trip: upload tool, provider, edits, sync."""
 
 import pytest
 
@@ -29,8 +29,14 @@ class SyncCounter:
         """Wait for a sync finishing after `after` had, then for the reload."""
         wait_until(lambda: self.finished > after or self.failures, 60, "vector sync")
         assert not self.failures
-        wait_for_tasks()  # edits queue a re-run
+        wait_for_tasks()
         pump(0.2)  # provider reload is deferred to the event loop
+
+
+def _sync(layer) -> None:
+    from plugin_dir.ui.layers import vector as vector_layers
+
+    vector_layers.sync_layers([layer])
 
 
 def _memory_layer():
@@ -151,7 +157,7 @@ def test_provider_read_edit_and_sync(uploaded):
         )
         api.qgis_vector.delete_features(uploaded.id, [rows["p1"]["kumoy_id"]])
         before = syncs.finished
-        layer.dataProvider().sync()
+        _sync(layer)
         syncs.wait(before)
         assert _attrs(layer, "name") == [("remote",), ("renamed",)]
 
@@ -161,7 +167,7 @@ def test_provider_read_edit_and_sync(uploaded):
         )
         old_path = layer.dataProvider()._cache_path
         before = syncs.finished
-        layer.dataProvider().sync()
+        _sync(layer)
         syncs.wait(before)
         assert layer.fields().names()[-1] == "remote_col"
         assert layer.featureCount() == 2
@@ -201,7 +207,7 @@ def test_provider_read_edit_and_sync(uploaded):
 
 
 def test_open_from_cache_without_request(uploaded):
-    """A cached vector opens offline (no request) and syncs in the background."""
+    """A cached vector opens offline (no request)."""
     from qgis.core import QgsProject
 
     from plugin_dir.kumoy import session
@@ -225,7 +231,7 @@ def test_open_from_cache_without_request(uploaded):
 
 def test_open_in_worker_thread(uploaded):
     """Off the main thread (Processing in the toolbox) the provider downloads
-    the features before returning instead of syncing in the background."""
+    the features before returning instead of waiting for the UI to sync."""
     from qgis.core import QgsVectorLayer
 
     from plugin_dir.kumoy import constants, local_cache
@@ -324,7 +330,7 @@ def test_large_diff_reloads_everything(uploaded):
         for _ in range(2):  # at most 1000 per request
             qv.add_features(uploaded.id, [{"kumoy_wkb": wkb, "properties": {}}] * 600)
         syncs = SyncCounter(uploaded.id)
-        layer.dataProvider().sync()
+        _sync(layer)
         syncs.wait(0)
         assert layer.featureCount() == before + 1200
     finally:

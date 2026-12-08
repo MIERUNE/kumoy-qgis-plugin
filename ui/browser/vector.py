@@ -59,8 +59,7 @@ class VectorItem(ResourceItem):
         return self.resource
 
     def create_layer(self):
-        # Opening must not block: the provider reads the local cache and
-        # syncs with the server in the background
+        # The layer syncs once added to the project (ui/layers/vector.py)
         layer = vector_layer.create_vector_layer(self.resource)
         vector_layer.apply_pixel_based_style(layer)
         return layer

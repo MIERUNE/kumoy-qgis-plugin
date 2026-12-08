@@ -1,8 +1,8 @@
 """The Layers panel indicator of a Kumoy layer whose data is still downloading.
 
-Shared by vectors (first download) and rasters (COG download): a gauge that
-fills with the progress, a warning that retries when clicked after a failure,
-and nothing otherwise.
+Rasters (COG download) show a gauge that fills with the progress; rasters and
+vectors whose first download did not finish show a warning that retries when
+clicked; nothing otherwise.
 """
 
 from typing import Callable, Dict, Iterable, Optional

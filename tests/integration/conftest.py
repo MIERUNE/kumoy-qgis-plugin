@@ -145,6 +145,7 @@ def plugin(qgis_app, qgis_plugin_path):
     )
     from plugin_dir.processing.provider import KumoyProcessingProvider
     from plugin_dir.ui import project_storage
+    from plugin_dir.ui.layers import vector as vector_layers
 
     settings_manager.set_custom_server(True, URL)
     registry = QgsProviderRegistry.instance()
@@ -159,7 +160,9 @@ def plugin(qgis_app, qgis_plugin_path):
     provider = KumoyProcessingProvider()
     QgsApplication.processingRegistry().addProvider(provider)
     project_storage.register()
+    vector_layers.register()  # syncs layers on add, after commits
     yield
+    vector_layers.unregister()
     project_storage.unregister()
     QgsApplication.processingRegistry().removeProvider(provider)
 

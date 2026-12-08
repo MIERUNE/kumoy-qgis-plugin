@@ -132,9 +132,20 @@ class KumoyPlugin:
             if provider.name() == DATA_PROVIDER_KEY:
                 sync_action = QAction(MAIN_ICON, i18n.tr("Sync Data"), menu)
                 sync_action.setIconVisibleInMenu(True)
-                # Area A's provider syncs in the background
-                sync_action.triggered.connect(lambda: provider.sync())
-                sync_action.setEnabled(not layer.isEditable())
+                # All selected Kumoy vectors at once: they sync in parallel
+                selected = self.iface.layerTreeView().selectedLayers()
+                if layer.id() not in {lyr.id() for lyr in selected}:
+                    selected = [layer]
+                layers = [
+                    lyr
+                    for lyr in selected
+                    if isinstance(lyr, QgsVectorLayer)
+                    and lyr.providerType() == DATA_PROVIDER_KEY
+                    and lyr.isValid()
+                    and not lyr.isEditable()
+                ]
+                sync_action.triggered.connect(lambda: vector_layers.sync_layers(layers))
+                sync_action.setEnabled(bool(layers))
                 self._insert_action_after_last_separator(menu, sync_action)
                 return
             label = i18n.tr("Convert to Kumoy Vector")

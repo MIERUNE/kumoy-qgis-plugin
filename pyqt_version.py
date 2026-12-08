@@ -1,6 +1,14 @@
 """Qt5/Qt6 compatibility layer"""
 
-from qgis.PyQt.QtCore import QT_VERSION_STR, QBuffer, QEvent, QIODevice, QLocale, Qt
+from qgis.PyQt.QtCore import (
+    QT_VERSION_STR,
+    QBuffer,
+    QEvent,
+    QEventLoop,
+    QIODevice,
+    QLocale,
+    Qt,
+)
 from qgis.PyQt.QtGui import QImage, QPainter, QRegion, QTextCursor
 from qgis.PyQt.QtNetwork import QHttpMultiPart, QNetworkReply, QNetworkRequest
 from qgis.PyQt.QtWidgets import (
@@ -274,12 +282,19 @@ def exec_menu(menu, position):
         return menu.exec(position)
 
 
-def exec_event_loop(loop):
+Q_EVENT_LOOP_FLAG = QEventLoop if QT_VERSION_INT <= 5 else QEventLoop.ProcessEventsFlag
+"""QEventLoop process events flags
+Qt5: QEventLoop.ExcludeUserInputEvents, etc.
+Qt6: QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents, etc.
+"""
+
+
+def exec_event_loop(loop, flags=Q_EVENT_LOOP_FLAG.AllEvents):
     """Execute a QEventLoop.
-    Qt5: loop.exec_()
-    Qt6: loop.exec()
+    Qt5: loop.exec_(flags)
+    Qt6: loop.exec(flags)
     """
     if QT_VERSION_INT <= 5:
-        return loop.exec_()
+        return loop.exec_(flags)
     else:
-        return loop.exec()
+        return loop.exec(flags)

@@ -1,17 +1,19 @@
-"""Kumoy vector data provider and the background sync of its local cache.
+"""Kumoy vector data provider and the sync of its local cache.
 
 Lifecycle:
-- With a local cache the provider opens it immediately (no network) and
-  starts a background sync.
+- With a local cache the provider opens it immediately (no network).
 - Without one, the constructor makes one blocking metadata request (QGIS
-  needs the fields synchronously) and downloads the features in the
-  background; the layer is empty and read-only until that finishes.
+  needs the fields synchronously); the layer is empty and read-only until
+  the features are downloaded.
+- The provider never syncs by itself: the UI runs `sync_now` while it is
+  locked (ui/layers/vector.py), so no sync races the user's edits. Opened in
+  a worker thread (Processing), the provider downloads synchronously.
 - When a sync of the vector finishes, every provider of it reopens the cache
   and refreshes its layers (fields, attribute tables, canvas).
 
 Edits go to the server first, then into the local cache, so the layer shows
-them right after the commit; a background diff sync then picks up changes
-made by others.
+them right after the commit; the UI then syncs to pick up changes made by
+others.
 """
 
 import threading
@@ -40,7 +42,7 @@ from qgis.PyQt import sip
 from qgis.PyQt.QtCore import QMetaType, QObject, QTimer, QVariant, pyqtSignal
 
 from ... import i18n
-from .. import api, constants, local_cache, session
+from .. import api, constants, local_cache
 from ..api.error import (
     AppError,
     ForbiddenError,
@@ -54,7 +56,7 @@ from ..api.qgis_vector import (
     MAX_ITEMS_PER_REQUEST,
     MAX_WKB_BASE64_LENGTH,
 )
-from ..tasks import Canceled, FunctionTask, run_task
+from ..tasks import FunctionTask
 from ..shared import shared
 from .feature_source import KumoyFeatureSource
 
@@ -115,21 +117,19 @@ def encode_uri(parts: Dict[str, str]) -> str:
 
 
 class SyncEvents(QObject):
-    """Progress of background syncs, for the UI (lives in the main thread).
+    """Cache updates, for the providers and the UI (lives in the main thread).
 
-    sync_failed carries the exception so the UI can pass it to its error
-    handler (401 ends the session; a canceled sync carries tasks.Canceled).
+    sync_failed is emitted when a provider cannot open (no cache and the
+    metadata request failed); it carries the exception so the UI can pass it
+    to its error handler (401 ends the session).
     """
 
-    sync_started = pyqtSignal(str)  # vector_id
     sync_finished = pyqtSignal(str)  # vector_id; the cache was updated
     sync_failed = pyqtSignal(str, str, object)  # vector_id, message, exception
 
 
 sync_events = shared("vector_sync_events", SyncEvents)
 
-_running: Dict[str, FunctionTask] = {}  # main thread only
-_rerun: Set[str] = set()
 _sync_locks: Dict[str, threading.Lock] = {}
 # How often a full download catches up with edits made while it ran before
 # it completes anyway (the sync queued by those edits fixes the rest)
@@ -165,69 +165,18 @@ def _paths_in_use() -> Set[str]:
     return {p._cache_path for p in providers if p._cache_path and not sip.isdeleted(p)}
 
 
-def sync_vector(vector_id: str, name: str = "", rerun: bool = True) -> None:
-    """Start a background sync of the vector's cache (main thread only).
-
-    While one runs for the vector, `rerun` makes it run once more afterwards:
-    after an edit the running one may have fetched too early. Opening more
-    layers of the vector passes False and just waits for the running one.
-    """
-    if not _is_main_thread():
-        return  # no event loop to deliver the result; caches are updated later
-    if vector_id in _running:
-        if rerun:
-            _rerun.add(vector_id)
-        return
-    _rerun.discard(vector_id)
-
-    def finish(task: FunctionTask) -> None:
-        if _running.get(vector_id) is task:
-            del _running[vector_id]
-
-    def on_success(_result) -> None:
-        finish(task)
-        sync_events.sync_finished.emit(vector_id)
-        if vector_id in _rerun:
-            sync_vector(vector_id, name)
-
-    def on_error(e: Exception) -> None:
-        finish(task)
-        _log(f"Sync of vector {name or vector_id} failed: {e}", Qgis.Warning)
-        sync_events.sync_failed.emit(vector_id, format_api_error(e), e)
-
-    def on_terminated() -> None:
-        # Canceled tasks call neither callback
-        if _running.get(vector_id) is task:
-            finish(task)
-            sync_events.sync_failed.emit(vector_id, "", Canceled())
-
-    task = run_task(
-        i18n.tr("Syncing vector: {}").format(name or vector_id),
-        lambda t: sync_now(vector_id, t),
-        on_success,
-        on_error,
-        can_cancel=True,
-    )
-    task.taskTerminated.connect(on_terminated)
-    _running[vector_id] = task
-    sync_events.sync_started.emit(vector_id)
-
-
-def running_sync(vector_id: str) -> Optional[FunctionTask]:
-    """The background sync task of the vector, if one runs (main thread).
-
-    Its progressChanged reports a full download's progress (0-100).
-    """
-    return _running.get(vector_id)
-
-
 def sync_now(vector_id: str, task: Optional[FunctionTask] = None) -> None:
-    """Bring the vector's cache up to date. Blocking; any thread."""
+    """Bring the vector's cache up to date. Blocking; any thread.
+
+    The providers of the vector reload once sync_finished reaches the main
+    thread. `task` lets a QgsTask report progress and cancel (tasks.Canceled).
+    """
     with _sync_lock(vector_id):
         try:
             _sync(vector_id, task)
         finally:
             local_cache.vector.cleanup(vector_id, keep=_paths_in_use())
+    sync_events.sync_finished.emit(vector_id)
 
 
 def _sync(vector_id: str, task: Optional[FunctionTask]) -> None:
@@ -406,15 +355,13 @@ class KumoyDataProvider(QgsVectorDataProvider):
             self.appendError(QgsErrorMessage("Invalid URI: vector_id is missing"))
             return
 
-        if self._open_cache():
-            if session.is_logged_in():
-                sync_vector(self._vector_id, self._name, rerun=False)
-        else:
+        if not self._open_cache():
             try:
                 if _is_main_thread():
+                    # The UI downloads the features once the layer is added
+                    # (ui/layers/vector.py); until then it is empty
                     self._vector = primed or api.vector.get_vector(self._vector_id)
                     self._set_columns(self._vector.columns)
-                    sync_vector(self._vector_id, self._name, rerun=False)
                 else:
                     # Processing etc.: blocking is fine and the caller needs data
                     sync_now(self._vector_id)
@@ -472,6 +419,9 @@ class KumoyDataProvider(QgsVectorDataProvider):
 
     def _on_sync_finished(self, vector_id: str) -> None:
         if vector_id == self._vector_id:
+            # Syncs run after the schema change was committed (the UI is
+            # locked meanwhile), so the cache has the new schema now
+            self._schema_ahead = False
             self._schedule_reload()
 
     def _schedule_reload(self) -> None:
@@ -487,15 +437,13 @@ class KumoyDataProvider(QgsVectorDataProvider):
         layers = self._layers()
         # Pending edits refer to fields by index: keep the schema until saved.
         # After addAttributes/deleteAttributes the cache has the old schema
-        # until the sync started after the change has finished.
-        keep = (self._schema_ahead and self._vector_id in _running) or any(
+        # until a sync has finished.
+        keep = self._schema_ahead or any(
             layer.isEditable() and layer.isModified() for layer in layers
         )
         old_fields = self._fields
         if not self._open_cache(keep_columns=keep):
             return
-        if not keep:
-            self._schema_ahead = False
         if self._fields != old_fields:
             for layer in layers:
                 layer.updateFields()
@@ -511,10 +459,6 @@ class KumoyDataProvider(QgsVectorDataProvider):
     def has_data(self) -> bool:
         """False until the first download finished: the layer shows nothing."""
         return self._cache_provider is not None
-
-    def sync(self) -> None:
-        """Start a background sync with the server ("Sync Data")."""
-        sync_vector(self._vector_id, self._name)
 
     # --- QgsDataProvider ----------------------------------------------------
 
@@ -645,8 +589,8 @@ class KumoyDataProvider(QgsVectorDataProvider):
             return False
         finally:
             self._in_edit = False
+            # The UI syncs after the commit (others' changes, new schema)
             self._schedule_reload()
-            self.sync()
 
     def _write_cache(self, rows, deleted_ids=(), partial=False) -> None:
         """Mirror a saved edit into the cache so the layer shows it at once."""
@@ -658,7 +602,7 @@ class KumoyDataProvider(QgsVectorDataProvider):
         try:
             local_cache.vector.write(cache.path, rows, deleted_ids, partial=partial)
         except Exception as e:
-            # The server has the edit; the background sync brings it later
+            # The server has the edit; the sync after the commit brings it
             _log(f"Cannot write edit to cache: {e}", Qgis.Warning)
 
     def _server_wkb(self, geometry: QgsGeometry) -> bytes:
