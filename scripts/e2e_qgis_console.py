@@ -442,7 +442,7 @@ def phase_1_login(config, server_url, state):
     settings_manager.store_setting("session_token", auth.get_access_token())
     settings_manager.store_setting("refresh_token", auth.get_refresh_token() or "")
     state["session_logged_in"] = True
-    _ok("Token persisted to QSettings")
+    _ok("Token persisted")
 
     # Identity check — refuses to continue if the wrong account was used.
     # Compare case-insensitively since the server may normalize emails and

@@ -121,9 +121,11 @@ def _post_auth_form(path: str, fields: Dict[str, str]) -> Tuple[Optional[int], A
 def _refresh_access_token(failed_token: str) -> bool:
     """Rotate tokens. Returns True when a newer access token is stored."""
     with _refresh_lock:
-        settings = get_settings()
+        # Reload: replaying a refresh token that another QGIS process already
+        # rotated would revoke the tokens of both
+        settings = get_settings(reload_tokens=True)
         if settings.session_token != failed_token:
-            # Another thread refreshed (or logged out) while we waited
+            # Another thread or process refreshed (or logged out) meanwhile
             return bool(settings.session_token)
         if not settings.refresh_token:
             # Legacy session token from the pre-OAuth plugin: nothing to refresh
