@@ -23,7 +23,7 @@ SETTING_GROUP = "/Kumoy"
 # Tokens live in the QGIS auth DB (encrypted with the master password), not in
 # the plaintext QSettings ini.
 _TOKEN_KEYS = ("session_token", "refresh_token")
-_AUTH_KEY_PREFIX = "kumoy_"
+_AUTH_SETTING_PREFIX = "kumoy_"
 # Decrypted once and kept in memory: get_settings() runs on every menu open and
 # on worker threads, where a master password prompt must not pop up.
 _tokens: Dict[str, str] = {}
@@ -44,14 +44,14 @@ def _load_tokens(reload: bool = False) -> Dict[str, str]:
             # Left by a plugin version that predates the auth DB. Kept in place
             # when it cannot be encrypted, so the next launch retries instead of
             # logging the user out.
-            if auth.storeAuthSetting(_AUTH_KEY_PREFIX + key, plaintext, True):
+            if auth.storeAuthSetting(_AUTH_SETTING_PREFIX + key, plaintext, True):
                 qsettings.remove(key)
             loaded[key] = plaintext
-        elif auth.existsAuthSetting(_AUTH_KEY_PREFIX + key):
+        elif auth.existsAuthSetting(_AUTH_SETTING_PREFIX + key):
             # Checked first because decrypting asks for the master password,
             # which users who never logged in to Kumoy must not be asked for.
             loaded[key] = auth.authSetting(
-                _AUTH_KEY_PREFIX + key, "", True
+                _AUTH_SETTING_PREFIX + key, "", True
             ) or _tokens.get(key, "")
         else:
             # A token that could not be encrypted only exists in memory
@@ -65,10 +65,12 @@ def _load_tokens(reload: bool = False) -> Dict[str, str]:
 def _store_token(key: str, value: str) -> None:
     tokens = _load_tokens()
     auth = QgsApplication.authManager()
-    stored = bool(value) and auth.storeAuthSetting(_AUTH_KEY_PREFIX + key, value, True)
-    if not stored and auth.existsAuthSetting(_AUTH_KEY_PREFIX + key):
+    stored = bool(value) and auth.storeAuthSetting(
+        _AUTH_SETTING_PREFIX + key, value, True
+    )
+    if not stored and auth.existsAuthSetting(_AUTH_SETTING_PREFIX + key):
         # Also after a failed store: a stale rotated token must not be replayed
-        auth.removeAuthSetting(_AUTH_KEY_PREFIX + key)
+        auth.removeAuthSetting(_AUTH_SETTING_PREFIX + key)
     if value and not stored:
         # No plaintext fallback: the login then lasts for this session only
         QgsMessageLog.logMessage(
