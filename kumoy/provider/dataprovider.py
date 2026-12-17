@@ -335,15 +335,17 @@ class KumoyDataProvider(QgsVectorDataProvider):
             v = column["type"]
 
             len = 0
-            if v == "string":
-                data_type = QVariant.String
-                len = constants.MAX_CHARACTERS_STRING_FIELD
-            elif v == "integer":
+            if v == "integer":
                 data_type = QVariant.LongLong
             elif v == "float":
                 data_type = QVariant.Double
-            else:
+            elif v == "boolean":
                 data_type = QVariant.Bool
+            else:
+                # Types added to the server later (e.g. "attachment") are stored
+                # as text. Falling back to Bool would show them as true/false.
+                data_type = QVariant.String
+                len = constants.MAX_CHARACTERS_STRING_FIELD
 
             f = QgsField(k, data_type)
             if len > 0:
