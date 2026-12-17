@@ -27,6 +27,8 @@ class KumoyVectorDetail(KumoyVector):
     extent: List[float]
     count: int
     columns: List[dict]
+    featureCreationLocked: bool = False
+    featureDeletionLocked: bool = False
 
 
 @dataclass
@@ -191,6 +193,8 @@ def get_vector(vector_id: str) -> KumoyVectorDetail:
         count=response.get("count", 0),
         columns=response.get("columns", []),
         role=response.get("role", "MEMBER"),
+        featureCreationLocked=response.get("featureCreationLocked", False),
+        featureDeletionLocked=response.get("featureDeletionLocked", False),
     )
 
     return vector

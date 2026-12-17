@@ -350,6 +350,11 @@ class KumoyDataProvider(QgsVectorDataProvider):
             f = QgsField(k, data_type)
             if len > 0:
                 f.setLength(len)
+            # Locked columns reject value changes on the server. Marking them read-only
+            # disables the attribute table and forms; the field calculator and Python
+            # can still write, so the server stays the enforcement point.
+            if column.get("locked"):
+                f.setReadOnly(True)
             fs.append(f)
 
         return fs
@@ -430,16 +435,20 @@ class KumoyDataProvider(QgsVectorDataProvider):
         role = self.kumoy_vector.role
 
         if role == "OWNER" or role == "ADMIN":
-            return (
+            capabilities = (
                 QgsVectorDataProvider.SelectAtId
-                | QgsVectorDataProvider.AddFeatures
-                | QgsVectorDataProvider.DeleteFeatures
                 | QgsVectorDataProvider.ChangeFeatures
                 | QgsVectorDataProvider.ChangeAttributeValues
                 | QgsVectorDataProvider.ChangeGeometries
                 | QgsVectorDataProvider.AddAttributes
                 | QgsVectorDataProvider.DeleteAttributes
             )
+            # Server rejects these when locked; hide the tools instead of failing on commit
+            if not self.kumoy_vector.featureCreationLocked:
+                capabilities |= QgsVectorDataProvider.AddFeatures
+            if not self.kumoy_vector.featureDeletionLocked:
+                capabilities |= QgsVectorDataProvider.DeleteFeatures
+            return capabilities
         elif role == "MEMBER":
             return (
                 QgsVectorDataProvider.SelectAtId
@@ -459,7 +468,8 @@ class KumoyDataProvider(QgsVectorDataProvider):
             chunk = kumoy_ids[i : i + DELETE_MAX_FEATURE_COUNT]
             try:
                 api.qgis_vector.delete_features(self.kumoy_vector.id, chunk)
-            except Exception:
+            except Exception as e:
+                self._push_api_error(e)
                 return False
         self._reload_vector()
         return True
@@ -483,7 +493,8 @@ class KumoyDataProvider(QgsVectorDataProvider):
             sliced = candidates[i : i + ADD_MAX_FEATURE_COUNT]
             try:
                 api.qgis_vector.add_features(self.kumoy_vector.id, sliced)
-            except Exception:
+            except Exception as e:
+                self._push_api_error(e)
                 return False, candidates[0:i]
 
         # reload
@@ -524,7 +535,8 @@ class KumoyDataProvider(QgsVectorDataProvider):
                 api.qgis_vector.change_attribute_values(
                     vector_id=self.kumoy_vector.id, attribute_items=chunk
                 )
-            except Exception:
+            except Exception as e:
+                self._push_api_error(e)
                 return False
 
         self._reload_vector()
@@ -543,7 +555,8 @@ class KumoyDataProvider(QgsVectorDataProvider):
                 api.qgis_vector.change_geometry_values(
                     vector_id=self.kumoy_vector.id, geometry_items=chunk
                 )
-            except Exception:
+            except Exception as e:
+                self._push_api_error(e)
                 return False
 
         self._reload_vector()
@@ -569,7 +582,8 @@ class KumoyDataProvider(QgsVectorDataProvider):
             api.qgis_vector.add_attributes(
                 vector_id=self.kumoy_vector.id, attributes=attr_list
             )
-        except Exception:
+        except Exception as e:
+            self._push_api_error(e)
             return False
 
         self._reload_vector()
@@ -584,8 +598,14 @@ class KumoyDataProvider(QgsVectorDataProvider):
             api.qgis_vector.delete_attributes(
                 vector_id=self.kumoy_vector.id, attribute_names=attribute_names
             )
-        except Exception:
+        except Exception as e:
+            self._push_api_error(e)
             return False
 
         self._reload_vector()
         return True
+
+    def _push_api_error(self, e: Exception) -> None:
+        # Without this QGIS only reports a generic commit failure, and the server's
+        # reason (e.g. a locked column or exceeded quota) never reaches the user.
+        self.pushError(format_api_error(e))
