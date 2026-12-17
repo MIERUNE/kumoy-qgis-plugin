@@ -435,16 +435,20 @@ class KumoyDataProvider(QgsVectorDataProvider):
         role = self.kumoy_vector.role
 
         if role == "OWNER" or role == "ADMIN":
-            return (
+            capabilities = (
                 QgsVectorDataProvider.SelectAtId
-                | QgsVectorDataProvider.AddFeatures
-                | QgsVectorDataProvider.DeleteFeatures
                 | QgsVectorDataProvider.ChangeFeatures
                 | QgsVectorDataProvider.ChangeAttributeValues
                 | QgsVectorDataProvider.ChangeGeometries
                 | QgsVectorDataProvider.AddAttributes
                 | QgsVectorDataProvider.DeleteAttributes
             )
+            # Server rejects these when locked; hide the tools instead of failing on commit
+            if not self.kumoy_vector.featureCreationLocked:
+                capabilities |= QgsVectorDataProvider.AddFeatures
+            if not self.kumoy_vector.featureDeletionLocked:
+                capabilities |= QgsVectorDataProvider.DeleteFeatures
+            return capabilities
         elif role == "MEMBER":
             return (
                 QgsVectorDataProvider.SelectAtId

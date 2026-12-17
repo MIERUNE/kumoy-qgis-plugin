@@ -90,3 +90,26 @@ def test_api_error_is_pushed_as_provider_error(qgis_app, monkeypatch):
 
     assert provider.changeAttributeValues({1: {1: "X"}}) is False
     assert any("Column is locked: code" in e for e in provider.errors())
+
+
+@pytest.mark.usefixtures("qgis_plugin_path")
+def test_feature_locks_drop_add_and_delete_capabilities(qgis_app):
+    """地物の追加・削除のロックは、それぞれの編集ツールを無効にする"""
+    from qgis.core import QgsVectorDataProvider
+
+    provider = _provider_with_columns([])
+    provider.kumoy_vector.role = "ADMIN"
+
+    def caps(creation: bool, deletion: bool):
+        provider.kumoy_vector.featureCreationLocked = creation
+        provider.kumoy_vector.featureDeletionLocked = deletion
+        c = provider.capabilities()
+        return (
+            bool(c & QgsVectorDataProvider.AddFeatures),
+            bool(c & QgsVectorDataProvider.DeleteFeatures),
+            bool(c & QgsVectorDataProvider.ChangeAttributeValues),
+        )
+
+    assert caps(False, False) == (True, True, True)
+    assert caps(True, False) == (False, True, True)
+    assert caps(False, True) == (True, False, True)
