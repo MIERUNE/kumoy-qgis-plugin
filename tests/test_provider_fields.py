@@ -39,3 +39,54 @@ def test_unknown_column_type_becomes_string(qgis_app):
         "b": QVariant.Bool,
         "photo": QVariant.String,
     }
+
+
+def _provider_with_columns(columns):
+    from qgis.core import QgsVectorDataProvider
+
+    from plugin_dir.kumoy.provider.dataprovider import KumoyDataProvider
+
+    class _Provider(KumoyDataProvider):
+        def __init__(self):
+            # KumoyDataProvider.__init__ はAPI通信・キャッシュ同期を伴うので飛ばす
+            QgsVectorDataProvider.__init__(self, "")
+            self.kumoy_vector = types.SimpleNamespace(id="vector-1", columns=columns)
+
+    return _Provider()
+
+
+@pytest.mark.usefixtures("qgis_plugin_path")
+def test_locked_column_is_read_only(qgis_app):
+    """ロックされたカラムは属性テーブル・フォームで編集できないようにする"""
+    provider = _provider_with_columns(
+        [
+            {"name": "code", "type": "string", "locked": True},
+            {"name": "memo", "type": "string", "locked": False},
+            # ロック未対応のサーバーは locked を返さない
+            {"name": "old", "type": "string"},
+        ]
+    )
+
+    fields = provider.fields()
+    assert {f.name(): f.isReadOnly() for f in fields} == {
+        "kumoy_id": False,
+        "code": True,
+        "memo": False,
+        "old": False,
+    }
+
+
+@pytest.mark.usefixtures("qgis_plugin_path")
+def test_api_error_is_pushed_as_provider_error(qgis_app, monkeypatch):
+    """コミット失敗時にサーバーの理由（ロックなど）がコミットエラーに出る"""
+    from plugin_dir.kumoy import api
+    from plugin_dir.kumoy.api.error import UnauthorizedError
+
+    def _reject(**_kwargs):
+        raise UnauthorizedError("Unauthorized", "Column is locked: code")
+
+    monkeypatch.setattr(api.qgis_vector, "change_attribute_values", _reject)
+    provider = _provider_with_columns([{"name": "code", "type": "string"}])
+
+    assert provider.changeAttributeValues({1: {1: "X"}}) is False
+    assert any("Column is locked: code" in e for e in provider.errors())
