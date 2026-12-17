@@ -147,6 +147,20 @@ def upload_file_to_presigned_put(
     _await_upload(reply, progress_callback, is_canceled)
 
 
+def upload_bytes_to_presigned_put(url: str, data: bytes, content_type: str) -> None:
+    """メモリ上のバイト列を presigned PUT でアップロードする（サムネイル等の小さなもの用）。"""
+    buffer = QBuffer()
+    buffer.setData(QByteArray(data))
+    buffer.open(Q_IODEVICE_OPEN_MODE.ReadOnly)
+
+    request = QNetworkRequest(QUrl(url))
+    request.setHeader(Q_NETWORK_REQUEST_HEADER.ContentTypeHeader, content_type)
+
+    reply = QgsNetworkAccessManager.instance().put(request, buffer)
+    buffer.setParent(reply)  # prevent GC; device must outlive the request
+    _await_upload(reply, None, None)
+
+
 def _neutralize_qgis_network_timeout(reply: QNetworkReply) -> None:
     """QGIS (QgsNetworkAccessManager) 側の無通信タイムアウトを無効化する。
 

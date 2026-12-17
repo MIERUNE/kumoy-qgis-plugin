@@ -19,6 +19,7 @@ from .ui.error_handler import handle_api_error
 from .kumoy import api
 from .kumoy.basemap import remove_xyz_connections
 from .kumoy.api.error import AppError, format_api_error
+from .kumoy.attachment import KumoyAttachmentStorage
 from .kumoy.constants import (
     DATA_PROVIDER_KEY,
     DOCUMENTATION_URL,
@@ -40,6 +41,7 @@ from .kumoy.settings_manager import (
 from .ui.browser.gui_provider import KumoyDataItemGuiProvider
 from .ui.browser.root import DataItemProvider
 from .ui.icons import MAIN_ICON
+from .ui.layers.attachment_widget import register_attachment_widget_autoconf
 from .ui.layers.convert import on_convert_layer_clicked
 from .ui.layers.indicators import update_kumoy_indicator
 
@@ -378,6 +380,14 @@ class KumoyPlugin:
         self.data_item_gui_provider = KumoyDataItemGuiProvider()
         QgsGui.dataItemGuiProviderRegistry().addProvider(self.data_item_gui_provider)
 
+        # Attachment columns: the storage behind QGIS's Attachment widget, and
+        # the plugin that picks that widget for them
+        self.attachment_storage = KumoyAttachmentStorage()
+        QgsApplication.externalStorageRegistry().registerExternalStorage(
+            self.attachment_storage
+        )
+        self.attachment_widget_autoconf = register_attachment_widget_autoconf()
+
         # Register processing provider
         self.processing_provider = KumoyProcessingProvider()
         QgsApplication.processingRegistry().addProvider(self.processing_provider)
@@ -449,6 +459,13 @@ class KumoyPlugin:
             QgsGui.dataItemGuiProviderRegistry().removeProvider(
                 self.data_item_gui_provider
             )
+
+        QgsApplication.externalStorageRegistry().unregisterExternalStorage(
+            self.attachment_storage
+        )
+        # QGIS has no API to unregister it; dropping the reference turns the
+        # registered entry into a no-op
+        self.attachment_widget_autoconf = None
 
         # Unregister processing provider
         close_all_processing_dialogs()
