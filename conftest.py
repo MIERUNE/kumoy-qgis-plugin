@@ -74,7 +74,9 @@ def _registered_fake_provider(qgis_app):
 
     from plugin_dir.kumoy.constants import DATA_PROVIDER_KEY
 
-    state = types.SimpleNamespace(extent=QgsRectangle(), feature_count=0)
+    state = types.SimpleNamespace(
+        extent=QgsRectangle(), feature_count=0, extra_fields=[]
+    )
 
     class _FakeProvider(QgsVectorDataProvider):
         @classmethod
@@ -99,6 +101,8 @@ def _registered_fake_provider(qgis_app):
         def fields(self):
             fields = QgsFields()
             fields.append(QgsField("kumoy_id", QVariant.LongLong))
+            for field in state.extra_fields:
+                fields.append(field)
             return fields
 
         def extent(self):
@@ -130,4 +134,5 @@ def fake_kumoy_provider(_registered_fake_provider):
 
     _registered_fake_provider.extent = QgsRectangle()
     _registered_fake_provider.feature_count = 0
+    _registered_fake_provider.extra_fields = []
     return _registered_fake_provider

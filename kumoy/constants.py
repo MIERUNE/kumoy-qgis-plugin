@@ -43,6 +43,14 @@ MAX_WKB_LENGTH = 10_000_000  # WKBのbase64エンコード後の最大文字列�
 # classic TIFF に書けず変換段階で失敗し、これが物理的な天井として働く。
 MAX_RASTER_UPLOAD_BYTES = 4_000_000_000
 
+# 添付カラム（kumoy-services の docs/attachment-adr.md）。
+# サーバー上のカラム型 "attachment" を QGIS では typeName で見分ける（値の型は String）
+ATTACHMENT_TYPE_NAME = "ATTACHMENT"
+# QgsExternalStorage の type。Attachment ウィジェットの StorageType に指定する
+ATTACHMENT_STORAGE_TYPE = "kumoy"
+# サーバー側の上限と同じ。超えるファイルは発行APIが拒否する
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+
 # 予約しているカラム名の接頭辞
 RESERVED_FIELD_NAME_PREFIX = "kumoy_"
 
