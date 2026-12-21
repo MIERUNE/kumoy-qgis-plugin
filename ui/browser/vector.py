@@ -237,7 +237,7 @@ class VectorItem(QgsDataItem):
             detail = api.vector.get_vector(self.vector.id)
             can_lock = api.organization.get_organization(
                 detail.project.team.organizationId
-            ).canLockVectorEdits
+            ).planSettings.canLockVectorEdits
         except Exception as e:
             handle_api_error(
                 e,

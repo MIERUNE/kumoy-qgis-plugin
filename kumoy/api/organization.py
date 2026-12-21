@@ -85,6 +85,9 @@ class PlanSettings:
     activityLogViewableDays: int
     canUseKeyphrase: bool
     canEditFeaturesOnWeb: bool
+    # The server applies its release gating here, so the plugin need not
+    # duplicate it. Removing locks is allowed regardless.
+    canLockVectorEdits: bool
 
 
 @dataclass
@@ -94,9 +97,6 @@ class OrganizationDetail(OrganizationWithRole):
     # Editor seats actually usable: plan quota plus additionally purchased seats,
     # so it can exceed planSettings.maxEditors.
     availableEditors: int
-    # planSettings with the server's release gating applied, so the plugin
-    # need not duplicate it. Removing locks is allowed regardless.
-    canLockVectorEdits: bool
     planSettings: PlanSettings
 
 
@@ -137,7 +137,6 @@ def get_organization(organization_id: str) -> OrganizationDetail:
         ),
         availableStorageUnits=response.get("availableStorageUnits", 0),
         availableEditors=response.get("availableEditors", 0),
-        canLockVectorEdits=response.get("canLockVectorEdits", False),
         planSettings=_parse_plan_settings(response.get("planSettings", {})),
     )
 
@@ -157,4 +156,5 @@ def _parse_plan_settings(settings: dict) -> PlanSettings:
         activityLogViewableDays=settings.get("activityLogViewableDays", 0),
         canUseKeyphrase=settings.get("canUseKeyphrase", False),
         canEditFeaturesOnWeb=settings.get("canEditFeaturesOnWeb", False),
+        canLockVectorEdits=settings.get("canLockVectorEdits", False),
     )
