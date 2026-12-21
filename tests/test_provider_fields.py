@@ -93,23 +93,26 @@ def test_api_error_is_pushed_as_provider_error(qgis_app, monkeypatch):
 
 
 @pytest.mark.usefixtures("qgis_plugin_path")
-def test_feature_locks_drop_add_and_delete_capabilities(qgis_app):
-    """地物の追加・削除のロックは、それぞれの編集ツールを無効にする"""
+def test_feature_locks_drop_capabilities(qgis_app):
+    """地物の追加・削除・位置の編集のロックは、それぞれの編集ツールを無効にする"""
     from qgis.core import QgsVectorDataProvider
 
     provider = _provider_with_columns([])
     provider.kumoy_vector.role = "ADMIN"
 
-    def caps(creation: bool, deletion: bool):
+    def caps(creation: bool, deletion: bool, geometry: bool):
         provider.kumoy_vector.featureCreationLocked = creation
         provider.kumoy_vector.featureDeletionLocked = deletion
+        provider.kumoy_vector.geometryEditLocked = geometry
         c = provider.capabilities()
         return (
             bool(c & QgsVectorDataProvider.AddFeatures),
             bool(c & QgsVectorDataProvider.DeleteFeatures),
+            bool(c & QgsVectorDataProvider.ChangeGeometries),
             bool(c & QgsVectorDataProvider.ChangeAttributeValues),
         )
 
-    assert caps(False, False) == (True, True, True)
-    assert caps(True, False) == (False, True, True)
-    assert caps(False, True) == (True, False, True)
+    assert caps(False, False, False) == (True, True, True, True)
+    assert caps(True, False, False) == (False, True, True, True)
+    assert caps(False, True, False) == (True, False, True, True)
+    assert caps(False, False, True) == (True, True, False, True)

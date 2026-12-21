@@ -439,7 +439,6 @@ class KumoyDataProvider(QgsVectorDataProvider):
                 QgsVectorDataProvider.SelectAtId
                 | QgsVectorDataProvider.ChangeFeatures
                 | QgsVectorDataProvider.ChangeAttributeValues
-                | QgsVectorDataProvider.ChangeGeometries
                 | QgsVectorDataProvider.AddAttributes
                 | QgsVectorDataProvider.DeleteAttributes
             )
@@ -448,6 +447,10 @@ class KumoyDataProvider(QgsVectorDataProvider):
                 capabilities |= QgsVectorDataProvider.AddFeatures
             if not self.kumoy_vector.featureDeletionLocked:
                 capabilities |= QgsVectorDataProvider.DeleteFeatures
+            # Only committed features lose geometry editing; QGIS still lets
+            # not-yet-committed ones be reshaped, matching the server's rule
+            if not self.kumoy_vector.geometryEditLocked:
+                capabilities |= QgsVectorDataProvider.ChangeGeometries
             return capabilities
         elif role == "MEMBER":
             return (
