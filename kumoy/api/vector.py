@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import List, Literal, Optional
 
 from .client import ApiClient
@@ -276,6 +276,11 @@ def delete_vector(vector_id: str) -> None:
 class UpdateVectorOptions:
     name: Optional[str] = None
     attribution: Optional[str] = None
+    # Replaces the whole set: columns not listed are unlocked
+    lockedColumns: Optional[List[str]] = None
+    featureCreationLocked: Optional[bool] = None
+    featureDeletionLocked: Optional[bool] = None
+    geometryEditLocked: Optional[bool] = None
 
 
 @dataclass
@@ -305,11 +310,7 @@ def update_vector(
         KumoyVector object
     """
 
-    payload = {}
-    if update_vector_options.name is not None:
-        payload["name"] = update_vector_options.name
-    if update_vector_options.attribution is not None:
-        payload["attribution"] = update_vector_options.attribution
+    payload = {k: v for k, v in asdict(update_vector_options).items() if v is not None}
 
     response = ApiClient.put(f"/vector/{vector_id}", payload)
 
