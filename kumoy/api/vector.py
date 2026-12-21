@@ -29,6 +29,7 @@ class KumoyVectorDetail(KumoyVector):
     columns: List[dict]
     featureCreationLocked: bool = False
     featureDeletionLocked: bool = False
+    geometryEditLocked: bool = False
 
 
 @dataclass
@@ -195,6 +196,7 @@ def get_vector(vector_id: str) -> KumoyVectorDetail:
         role=response.get("role", "MEMBER"),
         featureCreationLocked=response.get("featureCreationLocked", False),
         featureDeletionLocked=response.get("featureDeletionLocked", False),
+        geometryEditLocked=response.get("geometryEditLocked", False),
     )
 
     return vector
