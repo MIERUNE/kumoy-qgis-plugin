@@ -5,9 +5,8 @@ import types
 import pytest
 
 
-def _detail(can_lock, **locks):
+def _detail(**locks):
     return types.SimpleNamespace(
-        canLockEdits=can_lock,
         featureCreationLocked=locks.get("creation", False),
         featureDeletionLocked=False,
         geometryEditLocked=False,
@@ -22,7 +21,7 @@ def _detail(can_lock, **locks):
 def test_hidden_when_plan_cannot_lock_and_nothing_is_locked(qgis_app):
     from plugin_dir.ui.browser.vector import _build_lock_section
 
-    assert _build_lock_section(_detail(False)) is None
+    assert _build_lock_section(_detail(), False) is None
 
 
 @pytest.mark.usefixtures("qgis_plugin_path")
@@ -31,7 +30,7 @@ def test_checked_means_allowed(qgis_app):
 
     from plugin_dir.ui.browser.vector import _build_lock_section
 
-    group, values = _build_lock_section(_detail(True, creation=True, a=True))
+    group, values = _build_lock_section(_detail(creation=True, a=True), True)
     assert values() == {
         "featureCreationLocked": True,
         "featureDeletionLocked": False,
@@ -51,7 +50,7 @@ def test_off_plan_only_existing_locks_are_editable(qgis_app):
 
     from plugin_dir.ui.browser.vector import _build_lock_section
 
-    group, _ = _build_lock_section(_detail(False, a=True))
+    group, _ = _build_lock_section(_detail(a=True), False)
     enabled = {cb.text(): cb.isEnabled() for cb in group.findChildren(QCheckBox)}
     assert enabled["a"] is True
     assert enabled["b"] is False

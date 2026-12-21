@@ -30,7 +30,6 @@ class KumoyVectorDetail(KumoyVector):
     featureCreationLocked: bool = False
     featureDeletionLocked: bool = False
     geometryEditLocked: bool = False
-    canLockEdits: bool = False
 
 
 @dataclass
@@ -198,7 +197,6 @@ def get_vector(vector_id: str) -> KumoyVectorDetail:
         featureCreationLocked=response.get("featureCreationLocked", False),
         featureDeletionLocked=response.get("featureDeletionLocked", False),
         geometryEditLocked=response.get("geometryEditLocked", False),
-        canLockEdits=response.get("canLockEdits", False),
     )
 
     return vector

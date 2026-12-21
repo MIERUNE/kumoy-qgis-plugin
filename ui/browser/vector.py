@@ -48,14 +48,13 @@ from .utils import ErrorItem
 
 
 def _build_lock_section(
-    vector: api.vector.KumoyVectorDetail,
+    vector: api.vector.KumoyVectorDetail, can_lock: bool
 ) -> Optional[Tuple[QGroupBox, Callable[[], dict]]]:
     """ "Allowed operations" section, the same as the web edit form.
 
     Returns the widget and a function giving the lock fields for
     UpdateVectorOptions, or None when the plan cannot lock and nothing is locked.
     """
-    can_lock = vector.canLockEdits
     feature_locks = {
         "featureCreationLocked": (
             i18n.tr("Adding features"),
@@ -236,6 +235,9 @@ class VectorItem(QgsDataItem):
         # The list item lacks locks and columns, so fetch the detail
         try:
             detail = api.vector.get_vector(self.vector.id)
+            can_lock = api.organization.get_organization(
+                detail.project.team.organizationId
+            ).canLockVectorEdits
         except Exception as e:
             handle_api_error(
                 e,
@@ -265,7 +267,7 @@ class VectorItem(QgsDataItem):
         )
         form_layout.addRow(i18n.tr("Attribution:"), attribution_field)
 
-        lock_section = _build_lock_section(detail)
+        lock_section = _build_lock_section(detail, can_lock)
 
         # Create buttons
         button_box = QDialogButtonBox(QT_DIALOG_BUTTON_OK | QT_DIALOG_BUTTON_CANCEL)
