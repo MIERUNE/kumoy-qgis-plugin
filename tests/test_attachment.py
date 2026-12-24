@@ -6,7 +6,10 @@ store() / fetch() を直接呼ぶと sip が元の Python オブジェクトを�
 """
 
 import gc
+import http.server
 import os
+import threading
+import time
 import types
 from pathlib import Path
 from typing import Any, Iterator, List
@@ -15,6 +18,7 @@ import pytest
 from qgis.core import (
     Qgis,
     QgsApplication,
+    QgsEditorWidgetSetup,
     QgsFeature,
     QgsField,
     QgsFields,
@@ -23,7 +27,7 @@ from qgis.core import (
     QgsVectorLayer,
 )
 from qgis.gui import QgsExternalResourceWidget, QgsGui
-from qgis.PyQt.QtCore import QMimeData, QPointF, Qt, QUrl, QVariant
+from qgis.PyQt.QtCore import QMimeData, QPointF, Qt, QTimer, QUrl, QVariant
 from qgis.PyQt.QtGui import QDropEvent, QImage, QImageReader
 from qgis.PyQt.QtWidgets import QWidget
 
@@ -35,6 +39,18 @@ def _save_image(path: Path, width: int, height: int, fmt: str = "PNG") -> str:
     image.fill(Qt.GlobalColor.transparent)
     assert image.save(str(path), fmt)
     return str(path)
+
+
+class _SlowPut(http.server.BaseHTTPRequestHandler):
+    def do_PUT(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        time.sleep(0.1)
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
 
 
 def _pump(app: QgsApplication) -> None:
@@ -50,7 +66,6 @@ def attachment(qgis_plugin_path: None, tmp_path: Path, monkeypatch: Any):
     """API・アップロードを差し替え、呼び出しを記録する。"""
     from plugin_dir.kumoy import api, attachment
     from plugin_dir.kumoy.local_cache import attachment as cache
-    from plugin_dir.kumoy.upload import presigned
 
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir()
@@ -58,15 +73,17 @@ def attachment(qgis_plugin_path: None, tmp_path: Path, monkeypatch: Any):
 
     calls: List[tuple] = []
 
-    def create_attachment(vector_id, column, ext, size, thumbnail_size):
-        calls.append(("create", vector_id, column, ext, size, thumbnail_size))
-        return api.attachment.AttachmentUpload(
-            value=VALUE,
-            upload_url="https://s3.test/original",
-            content_type="image/png",
-            thumbnail_upload_url="https://s3.test/thumbnail",
-            thumbnail_content_type="image/jpeg",
-        )
+    issued = api.attachment.AttachmentUpload(
+        value=VALUE,
+        upload_url="https://s3.test/original",
+        content_type="image/png",
+        thumbnail_upload_url="https://s3.test/thumbnail",
+        thumbnail_content_type="image/jpeg",
+    )
+
+    def create_attachment(vector_id, ext, size, thumbnail_size):
+        calls.append(("create", vector_id, ext, size, thumbnail_size))
+        return issued
 
     def get_attachment(attachment_id):
         calls.append(("get", attachment_id))
@@ -74,21 +91,22 @@ def attachment(qgis_plugin_path: None, tmp_path: Path, monkeypatch: Any):
 
     monkeypatch.setattr(api.attachment, "create_attachment", create_attachment)
     monkeypatch.setattr(api.attachment, "get_attachment", get_attachment)
+    real_put = attachment._put
     monkeypatch.setattr(
-        presigned,
-        "upload_file_to_presigned_put",
-        lambda url, file_path, content_type: calls.append(
-            ("put_file", url, file_path, content_type)
-        ),
-    )
-    monkeypatch.setattr(
-        presigned,
-        "upload_bytes_to_presigned_put",
+        attachment,
+        "_put",
         lambda url, data, content_type: calls.append(
-            ("put_bytes", url, len(data), content_type)
+            ("put", url, len(data), content_type)
         ),
     )
-    return types.SimpleNamespace(module=attachment, calls=calls, cache_dir=cache_dir)
+    return types.SimpleNamespace(
+        module=attachment,
+        calls=calls,
+        cache_dir=cache_dir,
+        issued=issued,
+        real_put=real_put,
+        monkeypatch=monkeypatch,
+    )
 
 
 @pytest.fixture
@@ -130,12 +148,12 @@ class TestUpload:
         # PNG bytes under a .jpg name: the server serves by extension
         path = _save_image(tmp_path / "photo.jpg", 40, 30, "PNG")
 
-        assert attachment.module.upload(path, "vec-1", "photo") == VALUE
+        assert attachment.module.upload(path, "vec-1") == VALUE
 
         create = attachment.calls[0]
-        assert create[:4] == ("create", "vec-1", "photo", "png")
-        assert create[4] == os.path.getsize(path)
-        assert [c[0] for c in attachment.calls] == ["create", "put_file", "put_bytes"]
+        assert create[:3] == ("create", "vec-1", "png")
+        assert create[3] == os.path.getsize(path)
+        assert [c[0] for c in attachment.calls] == ["create", "put", "put"]
         # Cached, so that displaying it right after does not download it
         assert (attachment.cache_dir / VALUE).read_bytes() == Path(path).read_bytes()
 
@@ -144,7 +162,7 @@ class TestUpload:
         path.write_text("not an image")
 
         with pytest.raises(ValueError):
-            attachment.module.upload(str(path), "vec-1", "photo")
+            attachment.module.upload(str(path), "vec-1")
 
         assert attachment.calls == []
 
@@ -152,7 +170,7 @@ class TestUpload:
         path = _save_image(tmp_path / "photo.bmp", 40, 30, "BMP")
 
         with pytest.raises(ValueError):
-            attachment.module.upload(path, "vec-1", "photo")
+            attachment.module.upload(path, "vec-1")
 
         assert attachment.calls == []
 
@@ -165,7 +183,7 @@ class TestUpload:
         )
 
         with pytest.raises(ValueError):
-            attachment.module.upload(path, "vec-1", "photo")
+            attachment.module.upload(path, "vec-1")
 
         assert attachment.calls == []
 
@@ -198,7 +216,7 @@ class TestAttachmentWidget:
         layer = QgsVectorLayer(
             f"Point?crs=EPSG:4326&field={column}:string(255)", "l", "memory"
         )
-        layer.setEditorWidgetSetup(0, attachment_widget_setup("vec-1", column))
+        layer.setEditorWidgetSetup(0, attachment_widget_setup("vec-1"))
         layer.startEditing()
         return layer
 
@@ -240,10 +258,27 @@ class TestAttachmentWidget:
         _pump(qgis_app)
 
         assert wrapper.value() == VALUE
-        # The vector and column reach the storage through the widget config
-        assert attachment.calls[0][:4] == ("create", "vec-1", "photo", "png")
+        # The vector reaches the storage through the widget config
+        assert attachment.calls[0][:3] == ("create", "vec-1", "png")
         # The preview of what was just uploaded comes from the cache
         assert not [c for c in attachment.calls if c[0] == "get"]
+
+    def test_upload_does_not_run_an_event_loop(self, qgis_app, attachment, tmp_path):
+        # If the form could be closed while uploading, QGIS would crash
+        photo = _save_image(tmp_path / "photo.png", 40, 30)
+        fired = []
+        QTimer.singleShot(0, lambda: fired.append(True))
+        server = http.server.HTTPServer(("127.0.0.1", 0), _SlowPut)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        attachment.monkeypatch.setattr(attachment.module, "_put", attachment.real_put)
+        attachment.issued.upload_url = attachment.issued.thumbnail_upload_url = (
+            f"http://127.0.0.1:{server.server_port}/"
+        )
+
+        assert attachment.module.upload(photo, "vec-1") == VALUE
+
+        server.shutdown()
+        assert fired == []
 
     def test_showing_a_value_downloads_it(
         self, qgis_app, attachment, registered_storage
@@ -257,72 +292,32 @@ class TestAttachmentWidget:
         assert ("get", VALUE.split(".")[0]) in attachment.calls
         assert (attachment.cache_dir / VALUE).exists()
 
-    def test_column_name_with_special_characters(
-        self, qgis_app, attachment, registered_storage, tmp_path
-    ):
-        # The target travels as a QGIS expression literal and as "vector/column"
-        photo = _save_image(tmp_path / "photo.png", 40, 30)
-        column = "it's a/photo"
-        from plugin_dir.ui.layers.attachment_widget import attachment_widget_setup
-
-        layer = QgsVectorLayer("Point?crs=EPSG:4326", "l", "memory")
-        layer.dataProvider().addAttributes([QgsField(column, QVariant.String)])
-        layer.updateFields()
-        layer.setEditorWidgetSetup(0, attachment_widget_setup("vec-1", column))
-        layer.startEditing()
-        parent = QWidget()
-        _, resource = self._resource_widget(layer, parent, None)
-        parent.show()
-        _pump(qgis_app)
-
-        mime = QMimeData()
-        mime.setUrls([QUrl.fromLocalFile(photo)])
-        resource.fileWidget().dropEvent(
-            QDropEvent(
-                QPointF(5, 5),
-                Qt.DropAction.CopyAction,
-                mime,
-                Qt.MouseButton.LeftButton,
-                Qt.KeyboardModifier.NoModifier,
-            )
-        )
-        _pump(qgis_app)
-
-        assert attachment.calls[0][:3] == ("create", "vec-1", column)
-
 
 def test_attachment_columns_get_the_attachment_widget(
     qgis_app, qgis_plugin_path, fake_kumoy_provider
 ):
-    from plugin_dir.kumoy.constants import (
-        ATTACHMENT_STORAGE_TYPE,
-        ATTACHMENT_TYPE_NAME,
-        DATA_PROVIDER_KEY,
-    )
-    from plugin_dir.ui.layers.attachment_widget import (
-        register_attachment_widget_autoconf,
-    )
+    from plugin_dir.kumoy.constants import ATTACHMENT_TYPE_NAME, DATA_PROVIDER_KEY
+    from plugin_dir.ui.layers.attachment_widget import set_up_attachment_layers
 
-    fake_kumoy_provider.extra_fields = [
-        QgsField("photo", QVariant.String, ATTACHMENT_TYPE_NAME, 255),
-        QgsField("memo", QVariant.String, "VARCHAR", 255),
-    ]
+    def widget(name):
+        return layer.fields().field(name).editorWidgetSetup()
+
+    photo = QgsField("photo", QVariant.String, ATTACHMENT_TYPE_NAME, 255)
+    memo = QgsField("memo", QVariant.String, "VARCHAR", 255)
+    fake_kumoy_provider.extra_fields = [photo, memo]
     layer = QgsVectorLayer("project_id=p;vector_id=v", "l", DATA_PROVIDER_KEY)
-    assert layer.isValid()
-    registry = QgsGui.editorWidgetRegistry()
-    registry.initEditors()
 
-    autoconf = register_attachment_widget_autoconf()
-    gc.collect()
-    photo = registry.findBest(layer, "photo")
-    assert photo.type() == "ExternalResource"
-    assert photo.config()["StorageType"] == ATTACHMENT_STORAGE_TYPE
-    assert registry.findBest(layer, "memo").type() != "ExternalResource"
+    set_up_attachment_layers([layer])
+    assert widget("photo").type() == "ExternalResource"
+    assert widget("memo").isNull()
 
-    # Plugin unload: QGIS cannot unregister it, so it must go inert, not crash
-    del autoconf
-    gc.collect()
-    assert registry.findBest(layer, "photo").type() != "ExternalResource"
+    # A widget the user picked is kept; a column added later is set up
+    layer.setEditorWidgetSetup(1, QgsEditorWidgetSetup("TextEdit", {}))
+    added = QgsField("photo2", QVariant.String, ATTACHMENT_TYPE_NAME, 255)
+    fake_kumoy_provider.extra_fields = [photo, memo, added]
+    layer.updateFields()
+    assert widget("photo").type() == "TextEdit"
+    assert widget("photo2").type() == "ExternalResource"
 
 
 def test_split_and_duplicated_features_do_not_inherit_attachments(

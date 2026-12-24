@@ -22,18 +22,16 @@ class AttachmentUpload:
 
 
 def create_attachment(
-    vector_id: str, column: str, ext: str, bytes: int, thumbnail_bytes: int
+    vector_id: str, ext: str, bytes: int, thumbnail_bytes: int
 ) -> AttachmentUpload:
     """添付を発行し、原本とサムネイルのアップロード先を取得する。
 
     Raises:
         QuotaExceededError: ストレージの上限超過時（429）。
-        ValidateError: ``column`` が添付カラムでない場合（422）。
     """
     response = ApiClient.post(
         f"/_qgis/vector/{vector_id}/attachment",
         {
-            "column": column,
             "ext": ext,
             "bytes": bytes,
             "thumbnailBytes": thumbnail_bytes,

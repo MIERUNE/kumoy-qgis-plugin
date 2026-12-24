@@ -14,18 +14,19 @@ import shutil
 
 from qgis.core import (
     Qgis,
+    QgsBlockingNetworkRequest,
     QgsExternalStorage,
     QgsExternalStorageFetchedContent,
     QgsExternalStorageStoredContent,
 )
-from qgis.PyQt.QtCore import QBuffer, Qt
+from qgis.PyQt.QtCore import QBuffer, Qt, QUrl
 from qgis.PyQt.QtGui import QImage, QImageReader, QPainter
+from qgis.PyQt.QtNetwork import QNetworkRequest
 
 from .. import i18n
-from ..pyqt_version import Q_IODEVICE_OPEN_MODE
+from ..pyqt_version import Q_IODEVICE_OPEN_MODE, Q_NETWORK_REQUEST_HEADER
 from . import api, constants, local_cache
 from .api.error import format_api_error
-from .upload import presigned
 
 # サーバーが受け付ける形式。キーは QImageReader が判定した形式名、値は拡張子
 _EXTENSIONS = {"jpeg": "jpg", "png": "png", "webp": "webp"}
@@ -68,7 +69,19 @@ def make_thumbnail(reader: QImageReader) -> bytes:
     return bytes(buffer.data())
 
 
-def upload(file_path: str, vector_id: str, column: str) -> str:
+def _put(url: str, data: bytes, content_type: str) -> None:
+    # Must not run an event loop: if the form is closed while waiting, QGIS's
+    # widget is freed and crashes as soon as the upload reports its result.
+    # ponytail: QGIS freezes during the upload (20MB at most). A QgsTask avoids
+    # that, but has to detect that the widget is gone before emitting.
+    request = QNetworkRequest(QUrl(url))
+    request.setHeader(Q_NETWORK_REQUEST_HEADER.ContentTypeHeader, content_type)
+    blocking_request = QgsBlockingNetworkRequest()
+    if blocking_request.put(request, data) != QgsBlockingNetworkRequest.NoError:
+        raise Exception(f"Upload failed: {blocking_request.errorMessage()}")
+
+
+def upload(file_path: str, vector_id: str) -> str:
     """画像をアップロードし、添付カラムに書き込む属性値を返す。
 
     Raises:
@@ -93,15 +106,10 @@ def upload(file_path: str, vector_id: str, column: str) -> str:
 
     thumbnail = make_thumbnail(reader)
 
-    issued = api.attachment.create_attachment(
-        vector_id, column, ext, size, len(thumbnail)
-    )
-    presigned.upload_file_to_presigned_put(
-        issued.upload_url, file_path, issued.content_type
-    )
-    presigned.upload_bytes_to_presigned_put(
-        issued.thumbnail_upload_url, thumbnail, issued.thumbnail_content_type
-    )
+    issued = api.attachment.create_attachment(vector_id, ext, size, len(thumbnail))
+    with open(file_path, "rb") as f:
+        _put(issued.upload_url, f.read(), issued.content_type)
+    _put(issued.thumbnail_upload_url, thumbnail, issued.thumbnail_content_type)
 
     # The widget displays the value right after storing it; without this the
     # file just uploaded would be downloaded again
@@ -128,10 +136,10 @@ def fetch(value: str) -> str:
 
 
 class _StoredContent(QgsExternalStorageStoredContent):
-    def __init__(self, file_path: str, target: str):
+    def __init__(self, file_path: str, vector_id: str):
         super().__init__()
         self._file_path = file_path
-        self._target = target
+        self._vector_id = vector_id
         self._value = ""
 
     def url(self) -> str:
@@ -140,10 +148,7 @@ class _StoredContent(QgsExternalStorageStoredContent):
 
     def store(self) -> None:
         try:
-            # target is what the widget's "Storage URL" expression evaluated
-            # to: "{vectorId}/{column}". Column names may contain slashes.
-            vector_id, column = self._target.split("/", 1)
-            self._value = upload(self._file_path, vector_id, column)
+            self._value = upload(self._file_path, self._vector_id)
         except Exception as e:
             self.reportError(format_api_error(e))
             return
@@ -184,6 +189,7 @@ class KumoyAttachmentStorage(QgsExternalStorage):
         return constants.PLUGIN_NAME
 
     def doStore(self, filePath: str, url: str, authCfg: str = ""):
+        # url is the "StorageUrl" of the widget config
         return _StoredContent(filePath, url)
 
     def doFetch(self, url: str, authCfg: str = ""):
