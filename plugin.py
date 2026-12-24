@@ -41,7 +41,10 @@ from .kumoy.settings_manager import (
 from .ui.browser.gui_provider import KumoyDataItemGuiProvider
 from .ui.browser.root import DataItemProvider
 from .ui.icons import MAIN_ICON
-from .ui.layers.attachment_widget import register_attachment_widget_autoconf
+from .ui.layers.attachment_widget import (
+    register_attachment_widget_autoconf,
+    set_up_attachment_layers,
+)
 from .ui.layers.convert import on_convert_layer_clicked
 from .ui.layers.indicators import update_kumoy_indicator
 
@@ -412,6 +415,10 @@ class KumoyPlugin:
         )
         QgsProject.instance().layersAdded.connect(update_kumoy_indicator)
 
+        QgsProject.instance().layersAdded.connect(set_up_attachment_layers)
+        # Layers opened before the plugin was (re)loaded
+        set_up_attachment_layers(QgsProject.instance().mapLayers().values())
+
         # Create Plugin Menu
         self.kumoy_menu = QMenu(PLUGIN_NAME, self.win)
         self.kumoy_menu.setIcon(MAIN_ICON)
@@ -480,6 +487,7 @@ class KumoyPlugin:
             self.iface.projectRead.disconnect(self.check_kumoy_project_on_load)
             QgsProject.instance().projectSaved.disconnect(handle_project_saved)
             QgsProject.instance().layersAdded.disconnect(update_kumoy_indicator)
+            QgsProject.instance().layersAdded.disconnect(set_up_attachment_layers)
             QgsProject.instance().layerTreeRoot().removedChildren.disconnect(
                 update_kumoy_indicator
             )

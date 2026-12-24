@@ -1,18 +1,24 @@
-"""添付カラムに QGIS 標準の Attachment ウィジェットを自動で割り当てる。
+"""添付カラムのレイヤー側の設定。ウィジェットの自動割り当てと、分割・複製時の扱い。
 
-レイヤーに設定を書き込むのではなく、QGIS の「ウィジェットの自動設定」に答える形に
-する。ブラウザから追加したレイヤーでも、保存済みプロジェクトから開いたレイヤーでも、
+ウィジェットは、レイヤーに設定を書き込むのではなく、QGIS の「ウィジェットの自動設定」に
+答える形にする。ブラウザから追加したレイヤーでも、保存済みプロジェクトから開いたレイヤーでも、
 編集中に追加したカラムでも同じように効き、ユーザーが手動で選んだウィジェットは
 そちらが優先される。
 
 プロバイダが返すフィールドに設定を持たせる方法は使えない: QGIS はカラム追加の
 コミット時に、編集バッファのフィールドとプロバイダのフィールドをウィジェット設定
-込みで比較し、食い違うとコミットを失敗させる。
+込みで比較し、食い違うとコミットを失敗させる。分割・複製時の扱い（ポリシー）も同じ比較に
+含まれるため、こちらはレイヤーに設定する。
 """
 
+from functools import partial
+from typing import Iterable
+
 from qgis.core import (
+    Qgis,
     QgsEditorWidgetSetup,
     QgsExpression,
+    QgsMapLayer,
     QgsProperty,
     QgsPropertyCollection,
     QgsProviderRegistry,
@@ -84,3 +90,31 @@ def register_attachment_widget_autoconf() -> QgsEditorWidgetAutoConfPlugin:
     sip.transferto(autoconf, None)
     QgsGui.editorWidgetRegistry().registerAutoConfPlugin(autoconf)
     return autoconf
+
+
+def set_up_attachment_layers(layers: Iterable[QgsMapLayer]) -> None:
+    """地物を分割・複製したとき、新しい地物の添付欄を空にする。
+
+    1つの添付を持てる地物は1つだけで、値を写すとサーバーが保存を拒否する。
+    コピー＆ペーストにはこの設定が効かないので、サーバーのエラーに任せる。
+    """
+    for layer in layers:
+        if layer.providerType() != constants.DATA_PROVIDER_KEY:
+            continue
+        _unset_attachments_on_copy(layer)
+        # Columns added while editing, and styles loaded later (they reset the
+        # duplicate policies)
+        layer.updatedFields.connect(partial(_unset_attachments_on_copy, layer))
+
+
+def _unset_attachments_on_copy(layer: QgsVectorLayer) -> None:
+    split = Qgis.FieldDomainSplitPolicy.UnsetField
+    duplicate = Qgis.FieldDuplicatePolicy.UnsetField
+    for index, field in enumerate(layer.fields()):
+        if field.typeName() != constants.ATTACHMENT_TYPE_NAME:
+            continue
+        # Setting a policy marks the project as modified even if nothing changes
+        if field.splitPolicy() != split:
+            layer.setFieldSplitPolicy(index, split)
+        if field.duplicatePolicy() != duplicate:
+            layer.setFieldDuplicatePolicy(index, duplicate)

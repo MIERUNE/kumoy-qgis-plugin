@@ -33,7 +33,7 @@ QGIS向けクラウドサービス「Kumoy」を利用するためのプラグ�
   - `kumoy/api/` — APIクライアント。QgsBlockingNetworkRequestベースのHTTP通信、Bearer認証
   - `kumoy/provider/` — QGISデータプロバイダ実装（QgsVectorDataProvider）
   - `kumoy/local_cache/` — ローカルキャッシュ機構（純粋なファイル操作のみ）
-  - `kumoy/attachment.py` — 添付カラム（画像）の保存先。QGIS標準のAttachmentウィジェットから呼ばれる `QgsExternalStorage` の実装（アップロード・サムネイル生成・取得）。添付カラムは文字列型で、型名 `ATTACHMENT` で見分ける。ウィジェットの自動割り当ては `ui/layers/attachment_widget.py`
+  - `kumoy/attachment.py` — 添付カラム（画像）の保存先。QGIS標準のAttachmentウィジェットから呼ばれる `QgsExternalStorage` の実装（アップロード・サムネイル生成・取得）。添付カラムは文字列型で、型名 `ATTACHMENT` で見分ける。ウィジェットの自動割り当てと、分割・複製時に添付欄を空にする設定は `ui/layers/attachment_widget.py`
   - `kumoy/auth_manager.py` — OAuth2 Device Authorization Grant（client_id `kumoy-qgis`、スコープ付きトークン）。アクセストークン切れ（401）時のリフレッシュは `kumoy/api/client.py` が行う
   - `kumoy/settings_manager.py` — ドメイン状態の保存（QSettingsラッパー。session_token / refresh_token だけは平文を避けて QgsAuthManager の認証DBに暗号化して保持）
 - `ui/` — PyQt UI（ダイアログ、ブラウザパネル、レイヤーUI、保存ハンドラ、共通エラーハンドラ等）
@@ -86,7 +86,8 @@ Qt の .ts/.qm パイプラインは使わない。原文(英語)をキーにし
   読みやすいので、`from ..i18n import tr` ではなくモジュール経由で呼ぶ。プレースホルダは
   原文側に書き `.format()` で埋める。
   ```python
-  from .. import i18n        # ui/ 直下なら .. 、ui/browser/ なら ... など
+  from .. import i18n  # ui/ 直下なら .. 、ui/browser/ なら ... など
+
   label.setText(i18n.tr("Save Map"))
   msg = i18n.tr("An error occurred: {}").format(error_text)
   ```

@@ -12,7 +12,16 @@ from pathlib import Path
 from typing import Any, Iterator, List
 
 import pytest
-from qgis.core import QgsApplication, QgsFeature, QgsField, QgsVectorLayer
+from qgis.core import (
+    Qgis,
+    QgsApplication,
+    QgsFeature,
+    QgsField,
+    QgsFields,
+    QgsGeometry,
+    QgsUnsetAttributeValue,
+    QgsVectorLayer,
+)
 from qgis.gui import QgsExternalResourceWidget, QgsGui
 from qgis.PyQt.QtCore import QMimeData, QPointF, Qt, QUrl, QVariant
 from qgis.PyQt.QtGui import QDropEvent, QImage, QImageReader
@@ -314,3 +323,55 @@ def test_attachment_columns_get_the_attachment_widget(
     del autoconf
     gc.collect()
     assert registry.findBest(layer, "photo").type() != "ExternalResource"
+
+
+def test_split_and_duplicated_features_do_not_inherit_attachments(
+    qgis_app, qgis_plugin_path, fake_kumoy_provider
+):
+    from plugin_dir.kumoy.constants import ATTACHMENT_TYPE_NAME, DATA_PROVIDER_KEY
+    from plugin_dir.ui.layers.attachment_widget import set_up_attachment_layers
+
+    def policies(layer, name):
+        field = layer.fields().field(name)
+        return field.splitPolicy(), field.duplicatePolicy()
+
+    unset = (
+        Qgis.FieldDomainSplitPolicy.UnsetField,
+        Qgis.FieldDuplicatePolicy.UnsetField,
+    )
+    photo = QgsField("photo", QVariant.String, ATTACHMENT_TYPE_NAME, 255)
+    memo = QgsField("memo", QVariant.String, "VARCHAR", 255)
+    fake_kumoy_provider.extra_fields = [photo, memo]
+    layer = QgsVectorLayer("project_id=p;vector_id=v", "l", DATA_PROVIDER_KEY)
+
+    set_up_attachment_layers([layer])
+    assert policies(layer, "photo") == unset
+    assert policies(layer, "memo") == (
+        Qgis.FieldDomainSplitPolicy.Duplicate,
+        Qgis.FieldDuplicatePolicy.Duplicate,
+    )
+
+    # A column added after the layer was opened
+    added = QgsField("photo2", QVariant.String, ATTACHMENT_TYPE_NAME, 255)
+    fake_kumoy_provider.extra_fields = [photo, memo, added]
+    layer.updateFields()
+    gc.collect()
+    assert policies(layer, "photo2") == unset
+
+
+def test_unset_attribute_is_sent_as_null(qgis_plugin_path, monkeypatch):
+    from plugin_dir.kumoy.api import qgis_vector
+
+    sent = []
+    monkeypatch.setattr(
+        qgis_vector.ApiClient, "post", lambda endpoint, data: sent.append(data)
+    )
+    fields = QgsFields()
+    fields.append(QgsField("photo", QVariant.String))
+    feature = QgsFeature(fields)
+    feature.setGeometry(QgsGeometry.fromWkt("Point(0 0)"))
+    feature.setAttributes([QgsUnsetAttributeValue()])
+
+    qgis_vector.add_features("vec-1", [feature])
+
+    assert sent[0]["features"][0]["properties"] == {"photo": None}
