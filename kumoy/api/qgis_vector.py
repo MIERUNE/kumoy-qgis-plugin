@@ -1,7 +1,7 @@
 import base64
 from typing import Dict, List, Optional
 
-from qgis.core import QgsFeature
+from qgis.core import QgsFeature, QgsUnsetAttributeValue
 from qgis.PyQt.QtCore import QDate, QDateTime, QTime, QVariant
 
 from .. import constants
@@ -71,6 +71,11 @@ def add_features(
                 isinstance(feature["properties"][k], QVariant)
                 and feature["properties"][k].isNull()
             ):
+                feature["properties"][k] = None
+
+            # QGIS leaves this placeholder where a split / duplicated feature
+            # should not inherit the value (attachment columns)
+            elif isinstance(feature["properties"][k], QgsUnsetAttributeValue):
                 feature["properties"][k] = None
 
             # HACK: Replace Qt datetime objects to string

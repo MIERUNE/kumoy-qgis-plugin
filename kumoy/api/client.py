@@ -80,7 +80,9 @@ def _send(
     return blocking_request, err
 
 
-def _request(method: str, endpoint: str, data: Any = None) -> Any:
+def _authorized_send(
+    method: str, endpoint: str, data: Any = None
+) -> Tuple[QgsBlockingNetworkRequest, int]:
     url = f"{api_config.get_api_config().SERVER_URL}/api{endpoint}"
 
     token = get_token()
@@ -92,7 +94,11 @@ def _request(method: str, endpoint: str, data: Any = None) -> Any:
     # treating expiry as a logout.
     if _status_code(blocking_request) == 401 and _refresh_access_token(token):
         blocking_request, err = _send(method, url, get_token(), data)
-    return _process_response(blocking_request, err)
+    return blocking_request, err
+
+
+def _request(method: str, endpoint: str, data: Any = None) -> Any:
+    return _process_response(*_authorized_send(method, endpoint, data))
 
 
 def _post_auth_form(path: str, fields: Dict[str, str]) -> Tuple[Optional[int], Any]:
@@ -198,6 +204,14 @@ class ApiClient:
             query_items = [f"{key}={value}" for key, value in params.items()]
             endpoint = f"{endpoint}?{'&'.join(query_items)}"
         return _request("GET", endpoint)
+
+    @staticmethod
+    def get_bytes(endpoint: str) -> bytes:
+        """GET a binary resource. Errors are still the API's JSON errors."""
+        blocking_request, err = _authorized_send("GET", endpoint)
+        if err != QgsBlockingNetworkRequest.NoError:
+            _process_response(blocking_request, err)  # raises
+        return bytes(blocking_request.reply().content())
 
     @staticmethod
     def post(endpoint: str, data: Any) -> Any:

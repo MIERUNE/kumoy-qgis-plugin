@@ -19,6 +19,7 @@ from .ui.error_handler import handle_api_error
 from .kumoy import api
 from .kumoy.basemap import remove_xyz_connections
 from .kumoy.api.error import AppError, format_api_error
+from .kumoy.attachment import KumoyAttachmentStorage
 from .kumoy.constants import (
     DATA_PROVIDER_KEY,
     DOCUMENTATION_URL,
@@ -40,6 +41,7 @@ from .kumoy.settings_manager import (
 from .ui.browser.gui_provider import KumoyDataItemGuiProvider
 from .ui.browser.root import DataItemProvider
 from .ui.icons import MAIN_ICON
+from .ui.layers.attachment_widget import set_up_attachment_layers
 from .ui.layers.convert import on_convert_layer_clicked
 from .ui.layers.indicators import update_kumoy_indicator
 
@@ -378,6 +380,12 @@ class KumoyPlugin:
         self.data_item_gui_provider = KumoyDataItemGuiProvider()
         QgsGui.dataItemGuiProviderRegistry().addProvider(self.data_item_gui_provider)
 
+        # The storage behind QGIS's Attachment widget
+        self.attachment_storage = KumoyAttachmentStorage()
+        QgsApplication.externalStorageRegistry().registerExternalStorage(
+            self.attachment_storage
+        )
+
         # Register processing provider
         self.processing_provider = KumoyProcessingProvider()
         QgsApplication.processingRegistry().addProvider(self.processing_provider)
@@ -401,6 +409,10 @@ class KumoyPlugin:
             update_kumoy_indicator
         )
         QgsProject.instance().layersAdded.connect(update_kumoy_indicator)
+
+        QgsProject.instance().layersAdded.connect(set_up_attachment_layers)
+        # Layers opened before the plugin was (re)loaded
+        set_up_attachment_layers(QgsProject.instance().mapLayers().values())
 
         # Create Plugin Menu
         self.kumoy_menu = QMenu(PLUGIN_NAME, self.win)
@@ -450,6 +462,10 @@ class KumoyPlugin:
                 self.data_item_gui_provider
             )
 
+        # Unregistering would delete the storage and crash QGIS if a form still
+        # uses it. Rename it instead, so that the next load's storage is found.
+        self.attachment_storage.type = lambda: "kumoy-unloaded"
+
         # Unregister processing provider
         close_all_processing_dialogs()
         if self.processing_provider:
@@ -463,6 +479,7 @@ class KumoyPlugin:
             self.iface.projectRead.disconnect(self.check_kumoy_project_on_load)
             QgsProject.instance().projectSaved.disconnect(handle_project_saved)
             QgsProject.instance().layersAdded.disconnect(update_kumoy_indicator)
+            QgsProject.instance().layersAdded.disconnect(set_up_attachment_layers)
             QgsProject.instance().layerTreeRoot().removedChildren.disconnect(
                 update_kumoy_indicator
             )

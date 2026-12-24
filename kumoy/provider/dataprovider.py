@@ -1,4 +1,4 @@
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from qgis.core import (
     NULL,
@@ -29,7 +29,7 @@ from qgis.utils import iface
 
 from ... import i18n
 from ...pyqt_version import QT_APPLICATION_MODAL, exec_event_loop
-from .. import api, constants, local_cache
+from .. import api, attachment, constants, local_cache
 from ..api.error import NotFoundError, format_api_error
 from .feature_iterator import KumoyFeatureIterator
 from .feature_source import KumoyFeatureSource
@@ -173,6 +173,19 @@ class KumoyDataProvider(QgsVectorDataProvider):
                     maxLen=constants.MAX_CHARACTERS_STRING_FIELD,  # Maximum length for our system
                     minPrec=0,  # Not applicable for varchar
                     maxPrec=0,  # Not applicable for varchar
+                ),
+                # Stored as text like VARCHAR; the value points to an uploaded
+                # image. Keep it after VARCHAR: tools that look a type up by
+                # QVariant type take the first match.
+                QgsVectorDataProvider.NativeType(
+                    type=QVariant.String,
+                    typeDesc=i18n.tr("Attachment (image)"),
+                    subType=QVariant.String,
+                    typeName=constants.ATTACHMENT_TYPE_NAME,
+                    minLen=constants.MAX_CHARACTERS_STRING_FIELD,
+                    maxLen=constants.MAX_CHARACTERS_STRING_FIELD,
+                    minPrec=0,
+                    maxPrec=0,
                 ),
             ]
         )
@@ -350,6 +363,10 @@ class KumoyDataProvider(QgsVectorDataProvider):
             f = QgsField(k, data_type)
             if len > 0:
                 f.setLength(len)
+            if v == "attachment":
+                # How the rest of the plugin (and the user, in the layer
+                # properties) tells an attachment column from plain text
+                f.setTypeName(constants.ATTACHMENT_TYPE_NAME)
             fs.append(f)
 
         return fs
@@ -464,6 +481,17 @@ class KumoyDataProvider(QgsVectorDataProvider):
         self._reload_vector()
         return True
 
+    def _upload_attachments(self, properties: Dict[str, Any]) -> Dict[str, str]:
+        """保存前の画像をアップロードし、代わりに書き込む値をカラム名ごとに返す。"""
+        return {
+            column["name"]: attachment.upload(
+                properties[column["name"]], self.kumoy_vector.id
+            )
+            for column in self.kumoy_vector.columns
+            if column["type"] == "attachment"
+            and attachment.is_staged(properties.get(column["name"]))
+        }
+
     def addFeatures(self, features: List[QgsFeature], flags=None):
         candidates: list[QgsFeature] = list(
             filter(
@@ -482,8 +510,16 @@ class KumoyDataProvider(QgsVectorDataProvider):
         for i in range(0, len(features), ADD_MAX_FEATURE_COUNT):
             sliced = candidates[i : i + ADD_MAX_FEATURE_COUNT]
             try:
+                for feature in sliced:
+                    names = feature.fields().names()
+                    values = dict(zip(names, feature.attributes()))
+                    for name, value in self._upload_attachments(values).items():
+                        feature.setAttribute(names.index(name), value)
                 api.qgis_vector.add_features(self.kumoy_vector.id, sliced)
-            except Exception:
+            except Exception as e:
+                # Shown in QGIS's commit error dialog. The server explains why
+                # an attachment value was rejected (e.g. a pasted feature)
+                self.pushError(format_api_error(e))
                 return False, candidates[0:i]
 
         # reload
@@ -521,10 +557,15 @@ class KumoyDataProvider(QgsVectorDataProvider):
         for i in range(0, total_items, UPDATE_MAX_FEATURE_COUNT):
             chunk = attribute_items[i : i + UPDATE_MAX_FEATURE_COUNT]
             try:
+                for item in chunk:
+                    item["properties"].update(
+                        self._upload_attachments(item["properties"])
+                    )
                 api.qgis_vector.change_attribute_values(
                     vector_id=self.kumoy_vector.id, attribute_items=chunk
                 )
-            except Exception:
+            except Exception as e:
+                self.pushError(format_api_error(e))
                 return False
 
         self._reload_vector()
@@ -555,7 +596,9 @@ class KumoyDataProvider(QgsVectorDataProvider):
         for field in attributes:
             # Map QGIS field types to our supported types
             field_type = "string"  # Default to string
-            if field.type() == QVariant.LongLong:
+            if field.typeName() == constants.ATTACHMENT_TYPE_NAME:
+                field_type = "attachment"
+            elif field.type() == QVariant.LongLong:
                 field_type = "integer"
             elif field.type() == QVariant.Double:
                 field_type = "float"
@@ -569,7 +612,8 @@ class KumoyDataProvider(QgsVectorDataProvider):
             api.qgis_vector.add_attributes(
                 vector_id=self.kumoy_vector.id, attributes=attr_list
             )
-        except Exception:
+        except Exception as e:
+            self.pushError(format_api_error(e))
             return False
 
         self._reload_vector()
