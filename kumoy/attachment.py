@@ -5,12 +5,16 @@
 kumoy-services の docs/attachment-adr.md。
 
 ウィジェットはファイルを選んだ時点で（レイヤーの編集を確定する前に）``store`` を
-呼ぶ。この時点では添付はどの地物にも属さず、返した値が属性として保存されたときに
-サーバーが地物へ結び付ける。
+呼ぶ。ここではアップロードせず、手元の一時フォルダに写して（``stage``）、そのパスを
+属性値にする。アップロードするのは編集を保存するとき（``upload``。プロバイダが呼ぶ）。
+編集を破棄しても、サーバーには何も残らない。
 """
 
 import os
+import re
 import shutil
+import uuid
+from typing import Any
 
 from qgis.core import (
     Qgis,
@@ -18,6 +22,7 @@ from qgis.core import (
     QgsExternalStorage,
     QgsExternalStorageFetchedContent,
     QgsExternalStorageStoredContent,
+    QgsProcessingUtils,
 )
 from qgis.PyQt.QtCore import QBuffer, Qt, QUrl
 from qgis.PyQt.QtGui import QImage, QImageReader, QPainter
@@ -32,6 +37,10 @@ from .api.error import format_api_error
 _EXTENSIONS = {"jpeg": "jpg", "png": "png", "webp": "webp"}
 
 _THUMBNAIL_MAX_SIDE = 512
+
+# File name of a staged image. The random part keeps a path that comes from
+# somewhere else (e.g. a feature pasted from another layer) from being uploaded
+_STAGED_NAME_PATTERN = re.compile(r"kumoy-attachment-[0-9a-f]{32}\.(jpg|png|webp)")
 
 
 def make_thumbnail(reader: QImageReader) -> bytes:
@@ -70,10 +79,8 @@ def make_thumbnail(reader: QImageReader) -> bytes:
 
 
 def _put(url: str, data: bytes, content_type: str) -> None:
-    # Must not run an event loop: if the form is closed while waiting, QGIS's
-    # widget is freed and crashes as soon as the upload reports its result.
-    # ponytail: QGIS freezes during the upload (20MB at most). A QgsTask avoids
-    # that, but has to detect that the widget is gone before emitting.
+    # ponytail: QGIS freezes until every photo is uploaded, like the rest of the
+    # commit does. Show the progress if saving many photos becomes common.
     request = QNetworkRequest(QUrl(url))
     request.setHeader(Q_NETWORK_REQUEST_HEADER.ContentTypeHeader, content_type)
     blocking_request = QgsBlockingNetworkRequest()
@@ -81,12 +88,15 @@ def _put(url: str, data: bytes, content_type: str) -> None:
         raise Exception(f"Upload failed: {blocking_request.errorMessage()}")
 
 
-def upload(file_path: str, vector_id: str) -> str:
-    """画像をアップロードし、添付カラムに書き込む属性値を返す。
+def stage(file_path: str) -> str:
+    """選ばれた画像を一時フォルダに写し、保存されるまで属性値にするパスを返す。
+
+    元のファイルを直接使わないのは、保存する前に消されたり（SDカードを抜くなど）
+    書き換えられたりするため。一時フォルダは QGIS の終了時に消える（保存していない
+    編集も、そこで失われる）。
 
     Raises:
         ValueError: 対応していない形式・大きすぎるファイル。
-        Exception: API・アップロードの失敗。
     """
     reader = QImageReader(file_path)
     # The extension decides how the server serves the file, so trust the
@@ -96,34 +106,63 @@ def upload(file_path: str, vector_id: str) -> str:
     if ext is None:
         raise ValueError(i18n.tr("Only JPEG, PNG and WebP images can be attached."))
 
-    size = os.path.getsize(file_path)
-    if size > constants.MAX_ATTACHMENT_BYTES:
+    if os.path.getsize(file_path) > constants.MAX_ATTACHMENT_BYTES:
         raise ValueError(
             i18n.tr("The image is too large. The maximum size is {} MB.").format(
                 constants.MAX_ATTACHMENT_BYTES // (1024 * 1024)
             )
         )
 
-    thumbnail = make_thumbnail(reader)
+    staged_path = os.path.join(
+        QgsProcessingUtils.tempFolder(), f"kumoy-attachment-{uuid.uuid4().hex}.{ext}"
+    )
+    shutil.copyfile(file_path, staged_path)
+    return staged_path
 
-    issued = api.attachment.create_attachment(vector_id, ext, size, len(thumbnail))
-    with open(file_path, "rb") as f:
-        _put(issued.upload_url, f.read(), issued.content_type)
+
+def is_staged(value: Any) -> bool:
+    """まだアップロードしていない画像（``stage`` が返した値）かどうか。"""
+    return isinstance(value, str) and bool(
+        _STAGED_NAME_PATTERN.fullmatch(os.path.basename(value))
+    )
+
+
+def upload(staged_path: str, vector_id: str) -> str:
+    """``stage`` した画像をアップロードし、添付カラムに書き込む属性値を返す。
+
+    Raises:
+        Exception: API・アップロードの失敗。
+    """
+    reader = QImageReader(staged_path)
+    reader.setDecideFormatFromContent(True)
+    thumbnail = make_thumbnail(reader)
+    with open(staged_path, "rb") as f:
+        original = f.read()
+
+    issued = api.attachment.create_attachment(
+        vector_id, os.path.splitext(staged_path)[1][1:], len(original), len(thumbnail)
+    )
+    _put(issued.upload_url, original, issued.content_type)
     _put(issued.thumbnail_upload_url, thumbnail, issued.thumbnail_content_type)
 
-    # The widget displays the value right after storing it; without this the
-    # file just uploaded would be downloaded again
-    shutil.copyfile(file_path, local_cache.attachment.get_cache_path(issued.value))
+    # The form displays the value again right after saving; without this the
+    # file just uploaded would be downloaded
+    shutil.copyfile(staged_path, local_cache.attachment.get_cache_path(issued.value))
     return issued.value
 
 
 def fetch(value: str) -> str:
     """属性値が指す原本のローカルパスを返す。ローカルに無ければダウンロードする。
 
+    保存前の画像は ``stage`` した場所にあるので、そのまま返す。
+
     Raises:
         ValueError: 添付の値でない場合。
         Exception: API の失敗。
     """
+    if is_staged(value):
+        return value
+
     cache_path = local_cache.attachment.get_cache_path(value)
     if not os.path.exists(cache_path):
         data = api.attachment.get_attachment(value.split(".")[0])
@@ -136,10 +175,9 @@ def fetch(value: str) -> str:
 
 
 class _StoredContent(QgsExternalStorageStoredContent):
-    def __init__(self, file_path: str, vector_id: str):
+    def __init__(self, file_path: str):
         super().__init__()
         self._file_path = file_path
-        self._vector_id = vector_id
         self._value = ""
 
     def url(self) -> str:
@@ -148,7 +186,7 @@ class _StoredContent(QgsExternalStorageStoredContent):
 
     def store(self) -> None:
         try:
-            self._value = upload(self._file_path, self._vector_id)
+            self._value = stage(self._file_path)
         except Exception as e:
             self.reportError(format_api_error(e))
             return
@@ -189,8 +227,7 @@ class KumoyAttachmentStorage(QgsExternalStorage):
         return constants.PLUGIN_NAME
 
     def doStore(self, filePath: str, url: str, authCfg: str = ""):
-        # url is the "StorageUrl" of the widget config
-        return _StoredContent(filePath, url)
+        return _StoredContent(filePath)
 
     def doFetch(self, url: str, authCfg: str = ""):
         # url is the raw attribute value

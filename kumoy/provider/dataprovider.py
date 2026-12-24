@@ -1,4 +1,4 @@
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from qgis.core import (
     NULL,
@@ -29,7 +29,7 @@ from qgis.utils import iface
 
 from ... import i18n
 from ...pyqt_version import QT_APPLICATION_MODAL, exec_event_loop
-from .. import api, constants, local_cache
+from .. import api, attachment, constants, local_cache
 from ..api.error import NotFoundError, format_api_error
 from .feature_iterator import KumoyFeatureIterator
 from .feature_source import KumoyFeatureSource
@@ -481,6 +481,17 @@ class KumoyDataProvider(QgsVectorDataProvider):
         self._reload_vector()
         return True
 
+    def _upload_attachments(self, properties: Dict[str, Any]) -> Dict[str, str]:
+        """保存前の画像をアップロードし、代わりに書き込む値をカラム名ごとに返す。"""
+        return {
+            column["name"]: attachment.upload(
+                properties[column["name"]], self.kumoy_vector.id
+            )
+            for column in self.kumoy_vector.columns
+            if column["type"] == "attachment"
+            and attachment.is_staged(properties.get(column["name"]))
+        }
+
     def addFeatures(self, features: List[QgsFeature], flags=None):
         candidates: list[QgsFeature] = list(
             filter(
@@ -499,6 +510,11 @@ class KumoyDataProvider(QgsVectorDataProvider):
         for i in range(0, len(features), ADD_MAX_FEATURE_COUNT):
             sliced = candidates[i : i + ADD_MAX_FEATURE_COUNT]
             try:
+                for feature in sliced:
+                    names = feature.fields().names()
+                    values = dict(zip(names, feature.attributes()))
+                    for name, value in self._upload_attachments(values).items():
+                        feature.setAttribute(names.index(name), value)
                 api.qgis_vector.add_features(self.kumoy_vector.id, sliced)
             except Exception as e:
                 # Shown in QGIS's commit error dialog. The server explains why
@@ -541,6 +557,10 @@ class KumoyDataProvider(QgsVectorDataProvider):
         for i in range(0, total_items, UPDATE_MAX_FEATURE_COUNT):
             chunk = attribute_items[i : i + UPDATE_MAX_FEATURE_COUNT]
             try:
+                for item in chunk:
+                    item["properties"].update(
+                        self._upload_attachments(item["properties"])
+                    )
                 api.qgis_vector.change_attribute_values(
                     vector_id=self.kumoy_vector.id, attribute_items=chunk
                 )

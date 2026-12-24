@@ -6,16 +6,14 @@ store() / fetch() を直接呼ぶと sip が元の Python オブジェクトを�
 """
 
 import gc
-import http.server
 import os
-import threading
-import time
 import types
 from pathlib import Path
 from typing import Any, Iterator, List
 
 import pytest
 from qgis.core import (
+    NULL,
     Qgis,
     QgsApplication,
     QgsEditorWidgetSetup,
@@ -25,9 +23,10 @@ from qgis.core import (
     QgsGeometry,
     QgsUnsetAttributeValue,
     QgsVectorLayer,
+    QgsWkbTypes,
 )
 from qgis.gui import QgsExternalResourceWidget, QgsGui
-from qgis.PyQt.QtCore import QMimeData, QPointF, Qt, QTimer, QUrl, QVariant
+from qgis.PyQt.QtCore import QMimeData, QPointF, Qt, QUrl, QVariant
 from qgis.PyQt.QtGui import QDropEvent, QImage, QImageReader
 from qgis.PyQt.QtWidgets import QWidget
 
@@ -39,18 +38,6 @@ def _save_image(path: Path, width: int, height: int, fmt: str = "PNG") -> str:
     image.fill(Qt.GlobalColor.transparent)
     assert image.save(str(path), fmt)
     return str(path)
-
-
-class _SlowPut(http.server.BaseHTTPRequestHandler):
-    def do_PUT(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
-        time.sleep(0.1)
-        self.send_response(200)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-
-    def log_message(self, *args):
-        pass
 
 
 def _pump(app: QgsApplication) -> None:
@@ -91,7 +78,6 @@ def attachment(qgis_plugin_path: None, tmp_path: Path, monkeypatch: Any):
 
     monkeypatch.setattr(api.attachment, "create_attachment", create_attachment)
     monkeypatch.setattr(api.attachment, "get_attachment", get_attachment)
-    real_put = attachment._put
     monkeypatch.setattr(
         attachment,
         "_put",
@@ -103,9 +89,6 @@ def attachment(qgis_plugin_path: None, tmp_path: Path, monkeypatch: Any):
         module=attachment,
         calls=calls,
         cache_dir=cache_dir,
-        issued=issued,
-        real_put=real_put,
-        monkeypatch=monkeypatch,
     )
 
 
@@ -143,36 +126,37 @@ class TestThumbnail:
         assert (thumbnail.width(), thumbnail.height()) == (40, 30)
 
 
-class TestUpload:
-    def test_extension_follows_content_not_file_name(self, attachment, tmp_path):
+class TestStage:
+    """選んだ時点では手元に写すだけで、サーバーには何も送らない。"""
+
+    def test_copies_the_image_with_the_extension_of_its_content(
+        self, attachment, tmp_path
+    ):
         # PNG bytes under a .jpg name: the server serves by extension
         path = _save_image(tmp_path / "photo.jpg", 40, 30, "PNG")
+        content = Path(path).read_bytes()
 
-        assert attachment.module.upload(path, "vec-1") == VALUE
+        staged = attachment.module.stage(path)
+        os.remove(path)
 
-        create = attachment.calls[0]
-        assert create[:3] == ("create", "vec-1", "png")
-        assert create[3] == os.path.getsize(path)
-        assert [c[0] for c in attachment.calls] == ["create", "put", "put"]
-        # Cached, so that displaying it right after does not download it
-        assert (attachment.cache_dir / VALUE).read_bytes() == Path(path).read_bytes()
+        assert attachment.module.is_staged(staged)
+        assert staged.endswith(".png")
+        assert Path(staged).read_bytes() == content
+        assert attachment.module.fetch(staged) == staged
+        assert attachment.calls == []
 
-    def test_non_image_is_rejected_before_any_request(self, attachment, tmp_path):
+    def test_non_image_is_rejected(self, attachment, tmp_path):
         path = tmp_path / "notes.png"
         path.write_text("not an image")
 
         with pytest.raises(ValueError):
-            attachment.module.upload(str(path), "vec-1")
-
-        assert attachment.calls == []
+            attachment.module.stage(str(path))
 
     def test_unsupported_format_is_rejected(self, attachment, tmp_path):
         path = _save_image(tmp_path / "photo.bmp", 40, 30, "BMP")
 
         with pytest.raises(ValueError):
-            attachment.module.upload(path, "vec-1")
-
-        assert attachment.calls == []
+            attachment.module.stage(path)
 
     def test_too_large_file_is_rejected(self, attachment, tmp_path, monkeypatch):
         from plugin_dir.kumoy import constants
@@ -183,9 +167,116 @@ class TestUpload:
         )
 
         with pytest.raises(ValueError):
-            attachment.module.upload(path, "vec-1")
+            attachment.module.stage(path)
 
-        assert attachment.calls == []
+    @pytest.mark.parametrize("value", [None, "", VALUE, "/home/me/photo.jpg", 1])
+    def test_other_values_are_not_staged(self, attachment, value):
+        # Only what the user picked is uploaded, not any path in an attribute
+        assert not attachment.module.is_staged(value)
+
+
+class TestSave:
+    """編集の保存（プロバイダ）が、手元の画像をアップロードして値を差し替える。"""
+
+    @pytest.fixture
+    def provider(self, attachment, monkeypatch):
+        from plugin_dir.kumoy import api
+        from plugin_dir.kumoy.provider import dataprovider
+
+        class Provider(dataprovider.KumoyDataProvider):
+            def __init__(self):  # Skips loading the vector from the server
+                self.kumoy_vector = types.SimpleNamespace(
+                    id="vec-1",
+                    columns=[
+                        {"name": "photo", "type": "attachment"},
+                        {"name": "memo", "type": "string"},
+                    ],
+                )
+                self.errors: List[str] = []
+
+            def _reload_vector(self):
+                pass
+
+            def wkbType(self):
+                return QgsWkbTypes.Point
+
+            def pushError(self, msg):
+                self.errors.append(msg)
+
+        def record(name):
+            return lambda vector_id, *args, **kwargs: attachment.calls.append(
+                (name, *args, *kwargs.values())
+            )
+
+        monkeypatch.setattr(
+            api.qgis_vector, "change_attribute_values", record("change")
+        )
+        monkeypatch.setattr(
+            api.qgis_vector,
+            "add_features",
+            lambda vector_id, features: attachment.calls.append(
+                ("add", [f.attributes() for f in features])
+            ),
+        )
+        return Provider()
+
+    def test_change_uploads_then_writes_the_issued_value(
+        self, attachment, provider, tmp_path
+    ):
+        path = _save_image(tmp_path / "photo.png", 40, 30)
+        staged = attachment.module.stage(path)
+
+        # memo holds a staged path too, but only attachment columns are uploaded
+        assert provider.changeAttributeValues({7: {1: staged, 2: staged}})
+
+        assert [c[0] for c in attachment.calls] == ["create", "put", "put", "change"]
+        assert attachment.calls[0][:4] == (
+            "create",
+            "vec-1",
+            "png",
+            os.path.getsize(path),
+        )
+        assert attachment.calls[-1][1] == [
+            {"kumoy_id": 7, "properties": {"photo": VALUE, "memo": staged}}
+        ]
+        # Cached, so that displaying it right after does not download it
+        assert (attachment.cache_dir / VALUE).read_bytes() == Path(path).read_bytes()
+
+    def test_values_already_on_the_server_are_not_uploaded(self, attachment, provider):
+        assert provider.changeAttributeValues({7: {1: VALUE}, 8: {1: NULL}})
+
+        assert [c[0] for c in attachment.calls] == ["change"]
+
+    def test_add_uploads_then_writes_the_issued_value(
+        self, attachment, provider, tmp_path
+    ):
+        staged = attachment.module.stage(_save_image(tmp_path / "photo.png", 40, 30))
+        feature = QgsFeature(provider.fields())
+        feature.setGeometry(QgsGeometry.fromWkt("Point(0 0)"))
+        feature["photo"] = staged
+
+        ok, _ = provider.addFeatures([feature])
+
+        assert ok
+        assert [c[0] for c in attachment.calls] == ["create", "put", "put", "add"]
+        assert attachment.calls[-1][1][0][1] == VALUE
+
+    def test_failed_upload_fails_the_save_without_writing(
+        self, attachment, provider, tmp_path, monkeypatch
+    ):
+        staged = attachment.module.stage(_save_image(tmp_path / "photo.png", 40, 30))
+
+        def fail(*args):
+            raise Exception("offline")
+
+        monkeypatch.setattr(attachment.module, "_put", fail)
+
+        assert provider.changeAttributeValues({7: {1: staged}}) is False
+
+        assert [c[0] for c in attachment.calls] == ["create"]
+        assert "offline" in provider.errors[0]
+        # The edit stays in QGIS, and saving again uploads from here
+        assert os.path.exists(staged)
 
 
 class TestFetch:
@@ -216,7 +307,7 @@ class TestAttachmentWidget:
         layer = QgsVectorLayer(
             f"Point?crs=EPSG:4326&field={column}:string(255)", "l", "memory"
         )
-        layer.setEditorWidgetSetup(0, attachment_widget_setup("vec-1"))
+        layer.setEditorWidgetSetup(0, attachment_widget_setup())
         layer.startEditing()
         return layer
 
@@ -234,7 +325,7 @@ class TestAttachmentWidget:
         wrapper.setEnabled(True)
         return wrapper, resource
 
-    def test_picking_a_file_uploads_it(
+    def test_picking_a_file_stages_it(
         self, qgis_app, attachment, registered_storage, tmp_path
     ):
         photo = _save_image(tmp_path / "photo.png", 40, 30)
@@ -257,28 +348,9 @@ class TestAttachmentWidget:
         )
         _pump(qgis_app)
 
-        assert wrapper.value() == VALUE
-        # The vector reaches the storage through the widget config
-        assert attachment.calls[0][:3] == ("create", "vec-1", "png")
-        # The preview of what was just uploaded comes from the cache
-        assert not [c for c in attachment.calls if c[0] == "get"]
-
-    def test_upload_does_not_run_an_event_loop(self, qgis_app, attachment, tmp_path):
-        # If the form could be closed while uploading, QGIS would crash
-        photo = _save_image(tmp_path / "photo.png", 40, 30)
-        fired = []
-        QTimer.singleShot(0, lambda: fired.append(True))
-        server = http.server.HTTPServer(("127.0.0.1", 0), _SlowPut)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        attachment.monkeypatch.setattr(attachment.module, "_put", attachment.real_put)
-        attachment.issued.upload_url = attachment.issued.thumbnail_upload_url = (
-            f"http://127.0.0.1:{server.server_port}/"
-        )
-
-        assert attachment.module.upload(photo, "vec-1") == VALUE
-
-        server.shutdown()
-        assert fired == []
+        assert attachment.module.is_staged(wrapper.value())
+        # Neither picking nor previewing it talks to the server
+        assert attachment.calls == []
 
     def test_showing_a_value_downloads_it(
         self, qgis_app, attachment, registered_storage
@@ -352,6 +424,24 @@ def test_split_and_duplicated_features_do_not_inherit_attachments(
     layer.updateFields()
     gc.collect()
     assert policies(layer, "photo2") == unset
+
+
+def test_open_attribute_table_shows_saved_values(
+    qgis_app, qgis_plugin_path, fake_kumoy_provider
+):
+    from plugin_dir.kumoy.constants import ATTACHMENT_TYPE_NAME, DATA_PROVIDER_KEY
+    from plugin_dir.ui.layers.attachment_widget import set_up_attachment_layers
+
+    photo = QgsField("photo", QVariant.String, ATTACHMENT_TYPE_NAME, 255)
+    fake_kumoy_provider.extra_fields = [photo]
+    layer = QgsVectorLayer("project_id=p;vector_id=v", "l", DATA_PROVIDER_KEY)
+    set_up_attachment_layers([layer])
+    refreshed = []
+    layer.dataChanged.connect(lambda: refreshed.append(True))
+
+    layer.afterCommitChanges.emit()
+
+    assert refreshed
 
 
 def test_unset_attribute_is_sent_as_null(qgis_plugin_path, monkeypatch):

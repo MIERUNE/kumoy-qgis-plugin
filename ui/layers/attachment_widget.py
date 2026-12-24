@@ -16,7 +16,6 @@ from qgis.core import (
     Qgis,
     QgsEditorWidgetSetup,
     QgsMapLayer,
-    QgsProviderRegistry,
     QgsVectorLayer,
 )
 
@@ -27,13 +26,13 @@ _VIEWER_IMAGE = 1
 _STORAGE_ABSOLUTE = 0
 
 
-def attachment_widget_setup(vector_id: str) -> QgsEditorWidgetSetup:
+def attachment_widget_setup() -> QgsEditorWidgetSetup:
     return QgsEditorWidgetSetup(
         "ExternalResource",
         {
             "StorageType": constants.ATTACHMENT_STORAGE_TYPE,
-            # Handed to the storage, which has no other way to know the vector
-            "StorageUrl": vector_id,
+            # Not used by the storage, but QGIS refuses to store without it
+            "StorageUrl": constants.ATTACHMENT_STORAGE_TYPE,
             # Absolute: the attribute value reaches the storage untouched
             "RelativeStorage": _STORAGE_ABSOLUTE,
             "DocumentViewer": _VIEWER_IMAGE,
@@ -51,6 +50,14 @@ def set_up_attachment_layers(layers: Iterable[QgsMapLayer]) -> None:
         _set_up_attachment_fields(layer)
         # Columns added while editing, and styles loaded later
         layer.updatedFields.connect(partial(_set_up_attachment_fields, layer))
+        layer.afterCommitChanges.connect(partial(_refresh_saved_values, layer))
+
+
+def _refresh_saved_values(layer: QgsVectorLayer) -> None:
+    # Saving replaces the path of a picked image with the value from the server,
+    # which an open attribute table does not notice
+    if any(f.typeName() == constants.ATTACHMENT_TYPE_NAME for f in layer.fields()):
+        layer.dataChanged.emit()
 
 
 def _set_up_attachment_fields(layer: QgsVectorLayer) -> None:
@@ -67,9 +74,4 @@ def _set_up_attachment_fields(layer: QgsVectorLayer) -> None:
             layer.setFieldDuplicatePolicy(index, duplicate)
         # Keep a widget the user picked
         if field.editorWidgetSetup().isNull():
-            uri = QgsProviderRegistry.instance().decodeUri(
-                constants.DATA_PROVIDER_KEY, layer.source()
-            )
-            layer.setEditorWidgetSetup(
-                index, attachment_widget_setup(uri.get("vector_id", ""))
-            )
+            layer.setEditorWidgetSetup(index, attachment_widget_setup())
