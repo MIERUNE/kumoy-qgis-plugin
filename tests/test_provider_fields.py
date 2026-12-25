@@ -41,7 +41,7 @@ def test_unknown_column_type_becomes_string(qgis_app):
     }
 
 
-def _provider_with_columns(columns):
+def _provider_with_columns(columns, cached_layer=None):
     from qgis.core import QgsVectorDataProvider
 
     from plugin_dir.kumoy.provider.dataprovider import KumoyDataProvider
@@ -51,29 +51,105 @@ def _provider_with_columns(columns):
             # KumoyDataProvider.__init__ はAPI通信・キャッシュ同期を伴うので飛ばす
             QgsVectorDataProvider.__init__(self, "")
             self.kumoy_vector = types.SimpleNamespace(id="vector-1", columns=columns)
+            self.cached_layer = cached_layer
+
+        def _reload_vector(self):
+            pass
 
     return _Provider()
 
 
 @pytest.mark.usefixtures("qgis_plugin_path")
-def test_locked_column_is_read_only(qgis_app):
-    """ロックされたカラムは属性テーブル・フォームで編集できないようにする"""
+def test_locked_column_is_not_read_only(qgis_app):
+    """Read-only would also keep users from filling in new features"""
     provider = _provider_with_columns(
         [
             {"name": "code", "type": "string", "locked": True},
             {"name": "memo", "type": "string", "locked": False},
-            # ロック未対応のサーバーは locked を返さない
-            {"name": "old", "type": "string"},
         ]
     )
 
-    fields = provider.fields()
-    assert {f.name(): f.isReadOnly() for f in fields} == {
-        "kumoy_id": False,
-        "code": True,
-        "memo": False,
-        "old": False,
-    }
+    before = provider.fields()
+    assert not any(f.isReadOnly() for f in before)
+
+    # QGIS aborts a commit when the fields differ after adding a column
+    provider.kumoy_vector.columns[0]["locked"] = False
+    assert provider.fields() == before
+
+
+@pytest.mark.usefixtures("qgis_plugin_path")
+def test_unchanged_locked_values_are_not_sent(qgis_app, monkeypatch):
+    """QGIS merge tools write every column, including untouched locked ones"""
+    from qgis.core import NULL, QgsFeature, QgsVectorLayer
+
+    from plugin_dir.kumoy import api
+
+    sent = []
+    monkeypatch.setattr(
+        api.qgis_vector,
+        "change_attribute_values",
+        lambda vector_id, attribute_items: sent.extend(attribute_items),
+    )
+
+    cached = QgsVectorLayer(
+        "NoGeometry?field=kumoy_id:integer&field=code:string"
+        "&field=blank:string&field=memo:string",
+        "cache",
+        "memory",
+    )
+    feature = QgsFeature(cached.fields())
+    feature.setAttributes([1, "A", NULL, "x"])
+    assert cached.dataProvider().addFeatures([feature])[0]
+    fid = next(cached.getFeatures()).id()
+
+    provider = _provider_with_columns(
+        [
+            {"name": "code", "type": "string", "locked": True},
+            {"name": "blank", "type": "string", "locked": True},
+            {"name": "memo", "type": "string", "locked": False},
+        ],
+        cached,
+    )
+
+    # Unlocked columns are always sent, even when unchanged
+    assert provider.changeAttributeValues({fid: {1: "A", 2: NULL, 3: "x"}})
+    assert sent == [{"kumoy_id": fid, "properties": {"memo": "x"}}]
+
+    # Nothing left to send
+    sent.clear()
+    assert provider.changeAttributeValues({fid: {1: "A"}})
+    assert sent == []
+
+    # A real change must reach the server so that it is rejected, not dropped
+    assert provider.changeAttributeValues({fid: {1: "B", 2: "y"}})
+    assert sent == [{"kumoy_id": fid, "properties": {"code": "B", "blank": "y"}}]
+
+
+@pytest.mark.usefixtures("qgis_plugin_path")
+def test_apply_locks_keeps_columns(qgis_app):
+    provider = _provider_with_columns(
+        [
+            {"name": "a", "type": "string", "locked": True},
+            {"name": "b", "type": "string"},
+        ]
+    )
+    provider.apply_locks(
+        types.SimpleNamespace(
+            featureCreationLocked=True,
+            featureDeletionLocked=False,
+            geometryEditLocked=True,
+            columns=[
+                {"name": "b", "type": "string", "locked": True},
+                {"name": "added_later", "type": "string", "locked": True},
+            ],
+        )
+    )
+
+    vector = provider.kumoy_vector
+    assert vector.featureCreationLocked is True
+    assert vector.featureDeletionLocked is False
+    assert vector.geometryEditLocked is True
+    assert {c["name"]: c["locked"] for c in vector.columns} == {"a": False, "b": True}
 
 
 @pytest.mark.usefixtures("qgis_plugin_path")

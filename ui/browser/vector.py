@@ -52,7 +52,7 @@ def _build_lock_section(
 ) -> Optional[Tuple[QGroupBox, Callable[[], dict]]]:
     """ "Allowed operations" section, the same as the web edit form.
 
-    Returns the widget and a function giving the lock fields for
+    Returns the widget and a function giving the changed lock fields for
     UpdateVectorOptions, or None when the plan cannot lock and nothing is locked.
     """
     feature_locks = {
@@ -123,15 +123,22 @@ def _build_lock_section(
         scroll.setMaximumHeight(200)
         group_layout.addWidget(scroll)
 
-    def values() -> dict:
-        return {
-            **{key: not cb.isChecked() for key, cb in feature_boxes.items()},
-            "lockedColumns": [
-                name for name, cb in column_boxes.items() if not cb.isChecked()
-            ],
+    def changes() -> dict:
+        # Only what the user changed: resending the rest would undo locks that
+        # someone else changed while the dialog was open
+        changed = {
+            key: not cb.isChecked()
+            for key, cb in feature_boxes.items()
+            if cb.isChecked() == feature_locks[key][1]
         }
+        locked_columns = [
+            name for name, cb in column_boxes.items() if not cb.isChecked()
+        ]
+        if locked_columns != [c["name"] for c in vector.columns if c.get("locked")]:
+            changed["lockedColumns"] = locked_columns
+        return changed
 
-    return group, values
+    return group, changes
 
 
 class VectorItem(QgsDataItem):
@@ -296,6 +303,7 @@ class VectorItem(QgsDataItem):
         # Get values
         new_name = name_field.text()
         new_attribution = attribution_field.text()
+        lock_changes = lock_section[1]() if lock_section is not None else {}
 
         # Update vector
         try:
@@ -304,7 +312,7 @@ class VectorItem(QgsDataItem):
                 api.vector.UpdateVectorOptions(
                     name=new_name,
                     attribution=new_attribution,
-                    **(lock_section[1]() if lock_section is not None else {}),
+                    **lock_changes,
                 ),
             )
         except Exception as e:
@@ -318,6 +326,30 @@ class VectorItem(QgsDataItem):
         self.vector = updated_vector
         self.setName(updated_vector.name)
         self.refresh()
+        if lock_changes:
+            self._apply_locks_to_loaded_layers()
+
+    def _apply_locks_to_loaded_layers(self) -> None:
+        """Make layers already on the map follow the server's current locks"""
+        layers = [
+            layer
+            for layer in QgsProject.instance().mapLayers().values()
+            if layer.providerType() == constants.DATA_PROVIDER_KEY
+            and layer.dataProvider().vector_id == self.vector.id
+        ]
+        if not layers:
+            return
+
+        try:
+            latest = api.vector.get_vector(self.vector.id)
+        except Exception as e:
+            handle_api_error(e, parent=None, log_prefix=i18n.tr("Sync error"))
+            return
+
+        for layer in layers:
+            layer.dataProvider().apply_locks(latest)
+            # QGIS re-evaluates the editing tools on this signal
+            layer.readOnlyChanged.emit()
 
     def process_delete_vector(self) -> None:
         """Call API to delete the vector, remove from map and clear cache."""

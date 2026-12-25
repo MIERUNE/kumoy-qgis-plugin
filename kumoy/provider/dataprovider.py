@@ -350,11 +350,10 @@ class KumoyDataProvider(QgsVectorDataProvider):
             f = QgsField(k, data_type)
             if len > 0:
                 f.setLength(len)
-            # Locked columns reject value changes on the server. Marking them read-only
-            # disables the attribute table and forms; the field calculator and Python
-            # can still write, so the server stays the enforcement point.
-            if column.get("locked"):
-                f.setReadOnly(True)
+            # Locked columns are deliberately not marked read-only. QGIS would apply
+            # that to new features too, whose values the server accepts, and would
+            # abort a commit when the flag changes on reload. The server rejects
+            # changes to existing values.
             fs.append(f)
 
         return fs
@@ -504,8 +503,36 @@ class KumoyDataProvider(QgsVectorDataProvider):
         self._reload_vector()
         return True, candidates
 
+    def apply_locks(self, latest: api.vector.KumoyVectorDetail) -> None:
+        """Adopt the locks of `latest` without syncing features or columns."""
+        if self.kumoy_vector is None:
+            return
+        self.kumoy_vector.featureCreationLocked = latest.featureCreationLocked
+        self.kumoy_vector.featureDeletionLocked = latest.featureDeletionLocked
+        self.kumoy_vector.geometryEditLocked = latest.geometryEditLocked
+        locked = {c["name"] for c in latest.columns if c.get("locked")}
+        for column in self.kumoy_vector.columns:
+            column["locked"] = column["name"] in locked
+
+    def _current_locked_values(self, feature_ids: List[int]) -> Dict[int, dict]:
+        """Cached values of the locked columns, as {feature_id: {name: value}}."""
+        locked = [c["name"] for c in self.kumoy_vector.columns if c.get("locked")]
+        if not locked or self.cached_layer is None:
+            return {}
+        request = QgsFeatureRequest().setFilterFids(feature_ids)
+        request.setFlags(QgsFeatureRequest.NoGeometry)
+        return {
+            f.id(): {
+                name: None if f[name] == NULL else f[name]
+                for name in locked
+                if f.fieldNameIndex(name) >= 0
+            }
+            for f in self.cached_layer.getFeatures(request)
+        }
+
     def changeAttributeValues(self, attr_map: Dict[str, dict]) -> bool:
         attribute_items = []
+        locked_values = self._current_locked_values([int(fid) for fid in attr_map])
 
         for feature_id, raw_attr in attr_map.items():
             # raw_attr = {0: value, 1: value, ...}
@@ -519,13 +546,20 @@ class KumoyDataProvider(QgsVectorDataProvider):
 
                 # Handle QGIS NULL values
                 if value == NULL:
-                    properties[field_name] = None
-                else:
-                    properties[field_name] = value
+                    value = None
 
-            attribute_items.append(
-                {"kumoy_id": int(feature_id), "properties": properties}
-            )
+                # QGIS merge tools write every column, but the server rejects any
+                # request naming a locked one, even if its value is unchanged
+                current = locked_values.get(int(feature_id), {})
+                if field_name in current and current[field_name] == value:
+                    continue
+
+                properties[field_name] = value
+
+            if properties:
+                attribute_items.append(
+                    {"kumoy_id": int(feature_id), "properties": properties}
+                )
 
         if not attribute_items:
             return True
