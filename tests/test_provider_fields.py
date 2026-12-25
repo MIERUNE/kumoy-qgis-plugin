@@ -94,7 +94,11 @@ def test_api_error_is_pushed_as_provider_error(qgis_app, monkeypatch):
 
 @pytest.mark.usefixtures("qgis_plugin_path")
 def test_feature_locks_drop_capabilities(qgis_app):
-    """地物の追加・削除・位置の編集のロックは、それぞれの編集ツールを無効にする"""
+    """Creation/deletion locks drop their capability; the geometry lock must not.
+
+    Without ChangeGeometries, QGIS split/merge skips the geometry change but still
+    commits the added/deleted features, so the server never gets to reject it.
+    """
     from qgis.core import QgsVectorDataProvider
 
     provider = _provider_with_columns([])
@@ -115,4 +119,4 @@ def test_feature_locks_drop_capabilities(qgis_app):
     assert caps(False, False, False) == (True, True, True, True)
     assert caps(True, False, False) == (False, True, True, True)
     assert caps(False, True, False) == (True, False, True, True)
-    assert caps(False, False, True) == (True, True, False, True)
+    assert caps(False, False, True) == (True, True, True, True)
