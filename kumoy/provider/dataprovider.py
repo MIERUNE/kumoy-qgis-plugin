@@ -350,6 +350,10 @@ class KumoyDataProvider(QgsVectorDataProvider):
             f = QgsField(k, data_type)
             if len > 0:
                 f.setLength(len)
+            # Locked columns are deliberately not marked read-only. QGIS would apply
+            # that to new features too, whose values the server accepts, and would
+            # abort a commit when the flag changes on reload. The server rejects
+            # changes to existing values.
             fs.append(f)
 
         return fs
@@ -430,16 +434,23 @@ class KumoyDataProvider(QgsVectorDataProvider):
         role = self.kumoy_vector.role
 
         if role == "OWNER" or role == "ADMIN":
-            return (
+            capabilities = (
                 QgsVectorDataProvider.SelectAtId
-                | QgsVectorDataProvider.AddFeatures
-                | QgsVectorDataProvider.DeleteFeatures
                 | QgsVectorDataProvider.ChangeFeatures
                 | QgsVectorDataProvider.ChangeAttributeValues
+                # Kept even when geometryEditLocked: without it QGIS silently skips
+                # the geometry change in split/merge but still commits the added or
+                # deleted features, corrupting data. The server rejects the change.
                 | QgsVectorDataProvider.ChangeGeometries
                 | QgsVectorDataProvider.AddAttributes
                 | QgsVectorDataProvider.DeleteAttributes
             )
+            # Server rejects these when locked; hide the tools instead of failing on commit
+            if not self.kumoy_vector.featureCreationLocked:
+                capabilities |= QgsVectorDataProvider.AddFeatures
+            if not self.kumoy_vector.featureDeletionLocked:
+                capabilities |= QgsVectorDataProvider.DeleteFeatures
+            return capabilities
         elif role == "MEMBER":
             return (
                 QgsVectorDataProvider.SelectAtId
@@ -459,7 +470,8 @@ class KumoyDataProvider(QgsVectorDataProvider):
             chunk = kumoy_ids[i : i + DELETE_MAX_FEATURE_COUNT]
             try:
                 api.qgis_vector.delete_features(self.kumoy_vector.id, chunk)
-            except Exception:
+            except Exception as e:
+                self._push_api_error(e)
                 return False
         self._reload_vector()
         return True
@@ -483,15 +495,44 @@ class KumoyDataProvider(QgsVectorDataProvider):
             sliced = candidates[i : i + ADD_MAX_FEATURE_COUNT]
             try:
                 api.qgis_vector.add_features(self.kumoy_vector.id, sliced)
-            except Exception:
+            except Exception as e:
+                self._push_api_error(e)
                 return False, candidates[0:i]
 
         # reload
         self._reload_vector()
         return True, candidates
 
+    def apply_locks(self, latest: api.vector.KumoyVectorDetail) -> None:
+        """Adopt the locks of `latest` without syncing features or columns."""
+        if self.kumoy_vector is None:
+            return
+        self.kumoy_vector.featureCreationLocked = latest.featureCreationLocked
+        self.kumoy_vector.featureDeletionLocked = latest.featureDeletionLocked
+        self.kumoy_vector.geometryEditLocked = latest.geometryEditLocked
+        locked = {c["name"] for c in latest.columns if c.get("locked")}
+        for column in self.kumoy_vector.columns:
+            column["locked"] = column["name"] in locked
+
+    def _current_locked_values(self, feature_ids: List[int]) -> Dict[int, dict]:
+        """Cached values of the locked columns, as {feature_id: {name: value}}."""
+        locked = [c["name"] for c in self.kumoy_vector.columns if c.get("locked")]
+        if not locked or self.cached_layer is None:
+            return {}
+        request = QgsFeatureRequest().setFilterFids(feature_ids)
+        request.setFlags(QgsFeatureRequest.NoGeometry)
+        return {
+            f.id(): {
+                name: None if f[name] == NULL else f[name]
+                for name in locked
+                if f.fieldNameIndex(name) >= 0
+            }
+            for f in self.cached_layer.getFeatures(request)
+        }
+
     def changeAttributeValues(self, attr_map: Dict[str, dict]) -> bool:
         attribute_items = []
+        locked_values = self._current_locked_values([int(fid) for fid in attr_map])
 
         for feature_id, raw_attr in attr_map.items():
             # raw_attr = {0: value, 1: value, ...}
@@ -505,13 +546,20 @@ class KumoyDataProvider(QgsVectorDataProvider):
 
                 # Handle QGIS NULL values
                 if value == NULL:
-                    properties[field_name] = None
-                else:
-                    properties[field_name] = value
+                    value = None
 
-            attribute_items.append(
-                {"kumoy_id": int(feature_id), "properties": properties}
-            )
+                # QGIS merge tools write every column, but the server rejects any
+                # request naming a locked one, even if its value is unchanged
+                current = locked_values.get(int(feature_id), {})
+                if field_name in current and current[field_name] == value:
+                    continue
+
+                properties[field_name] = value
+
+            if properties:
+                attribute_items.append(
+                    {"kumoy_id": int(feature_id), "properties": properties}
+                )
 
         if not attribute_items:
             return True
@@ -524,7 +572,8 @@ class KumoyDataProvider(QgsVectorDataProvider):
                 api.qgis_vector.change_attribute_values(
                     vector_id=self.kumoy_vector.id, attribute_items=chunk
                 )
-            except Exception:
+            except Exception as e:
+                self._push_api_error(e)
                 return False
 
         self._reload_vector()
@@ -543,7 +592,8 @@ class KumoyDataProvider(QgsVectorDataProvider):
                 api.qgis_vector.change_geometry_values(
                     vector_id=self.kumoy_vector.id, geometry_items=chunk
                 )
-            except Exception:
+            except Exception as e:
+                self._push_api_error(e)
                 return False
 
         self._reload_vector()
@@ -569,7 +619,8 @@ class KumoyDataProvider(QgsVectorDataProvider):
             api.qgis_vector.add_attributes(
                 vector_id=self.kumoy_vector.id, attributes=attr_list
             )
-        except Exception:
+        except Exception as e:
+            self._push_api_error(e)
             return False
 
         self._reload_vector()
@@ -584,8 +635,14 @@ class KumoyDataProvider(QgsVectorDataProvider):
             api.qgis_vector.delete_attributes(
                 vector_id=self.kumoy_vector.id, attribute_names=attribute_names
             )
-        except Exception:
+        except Exception as e:
+            self._push_api_error(e)
             return False
 
         self._reload_vector()
         return True
+
+    def _push_api_error(self, e: Exception) -> None:
+        # Without this QGIS only reports a generic commit failure, and the server's
+        # reason (e.g. a locked column or exceeded quota) never reaches the user.
+        self.pushError(format_api_error(e))
